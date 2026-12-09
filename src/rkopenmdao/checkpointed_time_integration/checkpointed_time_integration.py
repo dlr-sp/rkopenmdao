@@ -11,6 +11,7 @@ from rkopenmdao.discretized_ode.discretized_ode import DiscretizedODE
 from rkopenmdao.error_controller import ErrorController
 from rkopenmdao.error_controllers import pseudo
 from rkopenmdao.error_measurer import ErrorMeasurer, SimpleErrorMeasurer
+from rkopenmdao.errors import ConvergenceError
 from rkopenmdao.integration_config import IntegrationConfig
 from rkopenmdao.time_discretization.time_discretization_scheme_interface import (
     TimeDiscretizationSchemeInterface,
@@ -367,15 +368,41 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
         scheme = self.time_discretization_scheme
 
         stall_counter = 0
+        model = self.ode._time_stage_problem.model
+        saved_outputs = model._outputs.asarray().copy()
+        # saved_residuals = model._residuals.asarray().copy()
         while True:
-            temp_discretization_state = deepcopy(
-                time_integration_state.discretization_state
-            )
-            temp_discretization_state = self.time_discretization_scheme.compute_step(
-                self.ode,
-                temp_discretization_state,
-                time_integration_state.step_size_suggestion[0],
-            )
+            try:
+                temp_discretization_state = deepcopy(
+                    time_integration_state.discretization_state
+                )
+                temp_discretization_state = (
+                    self.time_discretization_scheme.compute_step(
+                        self.ode,
+                        temp_discretization_state,
+                        time_integration_state.step_size_suggestion[0],
+                    )
+                )
+            except ConvergenceError:
+                print("Step computation failed, thus rejected.")
+                new_step_size = self.handle_step_failure(
+                    time_integration_state.step_size_suggestion[0],
+                    self.error_controller.config.lower_bound,
+                    self.error_controller.config.upper_bound,
+                )
+                if (
+                    new_step_size <= self.error_controller.config.lower_bound
+                    and time_integration_state.step_size_suggestion[0]
+                    <= self.error_controller.config.lower_bound
+                ):
+                    raise RuntimeError("Minimum timestep reached")
+                time_integration_state.step_size_suggestion[0] = new_step_size
+                print("Restarting with dt =", new_step_size)
+
+                model._outputs.set_val(saved_outputs)
+                # model._residuals.set_val(saved_residuals)
+                continue
+
             ode_state = self.time_discretization_scheme.get_ode_state(
                 self.ode,
                 temp_discretization_state,
@@ -620,3 +647,49 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
             step_size_history=np.zeros(0),
             error_history=np.zeros(0),
         )
+
+    def handle_step_failure(self, dt, dt_min, dt_max, safety_min=0.5, safety_max=0.95):
+        """
+        Reduce the timestep after a rejected step based on the nonlinear solver's
+        residual convergence.  The reduction factor is determined by the ratio of the
+        absolute residuals of the last two solver iterations. Faster convergence allows
+        a smaller timestep reduction, while poor convergence results in a more
+        conservative reduction. If fewer than two residuals are available,
+        safety_min is used.
+
+        Parameters
+        ----------
+        dt : float Current timestep size.
+        dt_min : float Minimum allowed timestep size.
+        dt_max : float Maximum allowed timestep size.
+        safety_min : float, optional Minimum reduction factor. Defaults to 0.5.
+        safety_max : float, optional Maximum reduction factor. Defaults to 0.95.
+
+        Returns
+        -------
+
+        float Updated timestep size, bounded by dt_min and dt_max."""
+        history = np.asarray(self.ode.residual_history, dtype=float)
+        if len(history) < 2:
+            return max(dt_min, dt * safety_min)
+
+        # Residual reduction between the last two iterations
+        if history[-2] > 0:
+            rho = history[-1] / history[-2]
+        else:
+            rho = 0.0
+
+        # Estimate convergence quality
+        #
+        # Small rho: residual decreases quickly
+        # Large rho: residual decreases slowly
+        # rho > 1: residual increases
+        if rho >= 1.0:
+            factor = 0.5
+        else:
+            # Map rho from [0, 1] to a timestep factor
+            factor = safety_max - (safety_max - safety_min) * rho
+        factor = np.clip(factor, safety_min, safety_max)
+
+        dt_new = np.clip(dt * factor, dt_min, dt_max)
+        return dt_new

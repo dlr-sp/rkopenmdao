@@ -29,3 +29,7 @@ class InnerErrorControllerError(ErrorControllerError, Exception):
     """Exception for the case that the inner ErrorController suggests
     larger delta T on failure.
     """
+
+
+class ConvergenceError(Exception):
+    """Exception for the case that the ODE computation fails."""
