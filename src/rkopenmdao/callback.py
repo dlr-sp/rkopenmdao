@@ -3,12 +3,15 @@
 from abc import ABC
 from dataclasses import dataclass, field
 from time import perf_counter
+from typing import Callable
+import warnings
 
 from rkopenmdao.discretized_ode.discretized_ode import DiscretizedODE
 from rkopenmdao.time_discretization.time_discretization_scheme_interface import (
     TimeDiscretizationSchemeInterface,
 )
 from rkopenmdao.states import TimeIntegrationState
+import numpy as np
 
 
 class Callback(ABC):
@@ -149,7 +152,7 @@ class TimeStepsLog(Callback):
     step of time integration.
     """
 
-    time_steps: list = field(default_factory=lambda: [])
+    residuals: list = field(default_factory=lambda: [])
 
     def after_iteration(
         self,
@@ -157,7 +160,74 @@ class TimeStepsLog(Callback):
         time_integration_state: TimeIntegrationState,
         ode: DiscretizedODE,
         discretization_scheme: TimeDiscretizationSchemeInterface,
-    ):
-        step_size = time_integration_state.step_size_history[0]
-        print(f"Step size: {step_size}")
-        self.time_steps.append(step_size)
+    ) -> None:
+        history = ode._solver_recorder.residual_history
+        if not history:
+            return
+
+        residual = history[-1]
+        self.residuals.append(residual)
+
+        print(
+            f"Time iteration {iteration:4d} | "
+            f"dt = {time_integration_state.step_size_suggestion[0]:.6e} | "
+            f"Residual = {residual:.8e}"  # Questionable
+        )
+        if not np.isfinite(residual):
+            print("WARNING: Non-finite residual!")
+
+
+@dataclass
+class NonLinearIterationsLog(Callback):
+    """Callback for printing nonlinear iteration residuals."""
+
+    residuals: list = field(default_factory=list)
+    step_sizes: list = field(default_factory=list)
+
+    def after_iteration(
+        self,
+        iteration: int,
+        time_integration_state: TimeIntegrationState,
+        ode: DiscretizedODE,
+        discretization_scheme: TimeDiscretizationSchemeInterface,
+    ) -> None:
+
+        # Get residuals collected during the Newton solve
+        print(f"\nTime integration iteration: {iteration}")
+        print("Residual history:")
+
+        print(f"{'Iteration':>10} {'Residual':>18} {'Reduction':>15}")
+        print("-" * 48)
+
+        previous = None
+        start = False
+        restart_count = 0
+        for nonlinear_iteration, residual in self.residuals:
+            if previous is None or previous == 0:
+                reduction = "-"
+            else:
+                reduction = f"{residual / previous:.3e}"
+
+            marker = ""
+            if not start:
+                marker = f" <-- Start : {self.step_sizes.pop(0)}"
+            if nonlinear_iteration == 0 and start:
+                print("\n" + "-" * 48)
+                restart_count += 1
+                marker = f" <-- RESTART {restart_count} : {self.step_sizes.pop(0)}"
+                reduction = "-"
+
+            elif previous is not None and residual > previous:
+                marker = " <-- DIVERGING"
+
+            print(
+                f"{nonlinear_iteration:10d} "
+                f"{residual:18.4e} "
+                f"{reduction:>15}{marker}"
+            )
+
+            previous = residual
+            start = True
+        print("=" * 48 + "\n")
+
+        self.residuals.clear()

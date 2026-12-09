@@ -12,6 +12,7 @@ import openmdao.api as om
 from openmdao.vectors.vector import Vector
 
 from rkopenmdao.components import UnsteadyComponentMixin
+from rkopenmdao.errors import ConvergenceError
 from rkopenmdao.metadata_extractor import (
     TimeIntegrationMetadata,
     TimeIntegrationQuantity,
@@ -26,6 +27,7 @@ from rkopenmdao.states import (
     DiscretizedODEInputState,
     DiscretizedODEResultState,
 )
+from rkopenmdao.utils.openmdao_utils import ResidualRecorder
 
 
 class OpenMDAOODE(DiscretizedODE):
@@ -64,6 +66,7 @@ class OpenMDAOODE(DiscretizedODE):
     _om_run_solve_linear: Callable[[str], None]
     _norm_exclusions: list
     _norm_order: Union[float, str]
+    _source_cache: dict = {}
 
     def __init__(
         self,
@@ -72,6 +75,7 @@ class OpenMDAOODE(DiscretizedODE):
         independent_input_quantities: Optional[list] = None,
         norm_exclusions: Optional[list] = None,
         norm_order: Union[float, str] = 2.0,
+        solver_recorder: ResidualRecorder = None,
     ):
         """
         Initializes the discretized ODE by wrapping the passed OpenMDAO problem,
@@ -93,11 +97,13 @@ class OpenMDAOODE(DiscretizedODE):
             List of quantities excluded during calculation of norms.
         norm_order: Union[float, str]
             Order used for the norm.
+        solver_recorder: ResidualRecorder
+            A `CaseRecorder` which stores iterative nonlinear solver residual window
+            in memory.
         """
         self._time_stage_problem = time_stage_problem
         # We need setup to be finished
         self._time_stage_problem.setup()
-        self._time_stage_problem.final_setup()
         # Create data exchange object to OpenMDAO and overwrite all instances in
         # unsteady components in the model of time_stage_problem with it.
         self._om_data_exchange = OMDataExchange()
@@ -138,6 +144,8 @@ class OpenMDAOODE(DiscretizedODE):
         else:
             self._norm_exclusions = norm_exclusions
         self._norm_order = norm_order
+        self._solver_recorder = solver_recorder
+        self._time_stage_problem.final_setup()
 
     def compute_update(
         self,
@@ -175,7 +183,13 @@ class OpenMDAOODE(DiscretizedODE):
         )
         self._om_data_exchange.step_size = step_size
         self._om_data_exchange.stage_factor = stage_factor
-        self._time_stage_problem.model.run_solve_nonlinear()
+
+        try:
+            self._solver_recorder.push_step_size(step_size)
+            self._solver_recorder.reset()
+            self._time_stage_problem.model.run_solve_nonlinear()
+        except om.AnalysisError:
+            raise ConvergenceError
 
         stage_update = np.zeros_like(ode_input.step_input)
         stage_state = np.zeros_like(stage_update)
@@ -400,9 +414,7 @@ class OpenMDAOODE(DiscretizedODE):
         """
         if self.time_integration_metadata.time_variable:
             om_vector[
-                self._time_stage_problem.model.get_source(
-                    self.time_integration_metadata.time_variable
-                )
+                self._get_source_cached(self.time_integration_metadata.time_variable)
             ] = (
                 time[0] * factor
             )  # pylint: disable=superfluous-parens
@@ -413,14 +425,14 @@ class OpenMDAOODE(DiscretizedODE):
                 end = quantity.array_metadata.end_index
                 if quantity.translation_metadata.step_input_var is not None:
                     om_vector[
-                        self._time_stage_problem.model.get_source(
+                        self._get_source_cached(
                             quantity.translation_metadata.step_input_var
                         )
                     ] = factor * step_input[start:end].reshape(
                         quantity.array_metadata.shape
                     )
                     om_vector[
-                        self._time_stage_problem.model.get_source(
+                        self._get_source_cached(
                             quantity.translation_metadata.accumulated_stage_var
                         )
                     ] = factor * stage_input[start:end].reshape(
@@ -433,7 +445,7 @@ class OpenMDAOODE(DiscretizedODE):
                 start = quantity.array_metadata.start_index
                 end = quantity.array_metadata.end_index
                 om_vector[
-                    self._time_stage_problem.model.get_source(
+                    self._get_source_cached(
                         quantity.translation_metadata.time_independent_input_var
                     )
                 ] = factor * independent_input[start:end].reshape(
@@ -500,9 +512,7 @@ class OpenMDAOODE(DiscretizedODE):
         """
         if self.time_integration_metadata.time_variable:
             time[0] = om_vector[
-                self._time_stage_problem.model.get_source(
-                    self.time_integration_metadata.time_variable
-                )
+                self._get_source_cached(self.time_integration_metadata.time_variable)
             ][0]
         for quantity in self.time_integration_metadata.time_integration_quantity_list:
             if quantity.array_metadata.local:
@@ -510,12 +520,12 @@ class OpenMDAOODE(DiscretizedODE):
                 end = quantity.array_metadata.end_index
                 if quantity.translation_metadata.step_input_var is not None:
                     step_input[start:end] = om_vector[
-                        self._time_stage_problem.model.get_source(
+                        self._get_source_cached(
                             quantity.translation_metadata.step_input_var
                         )
                     ].flatten()
                     stage_input[start:end] = om_vector[
-                        self._time_stage_problem.model.get_source(
+                        self._get_source_cached(
                             quantity.translation_metadata.accumulated_stage_var
                         )
                     ].flatten()
@@ -526,7 +536,7 @@ class OpenMDAOODE(DiscretizedODE):
                 start = quantity.array_metadata.start_index
                 end = quantity.array_metadata.end_index
                 independent_input[start:end] = om_vector[
-                    self._time_stage_problem.model.get_source(
+                    self._get_source_cached(
                         quantity.translation_metadata.time_independent_input_var
                     )
                 ].flatten()
@@ -702,3 +712,13 @@ class OpenMDAOODE(DiscretizedODE):
         """
         exponent = 1.0 if order in [np.inf, -np.inf, 0.0] else 1.0 / order
         return norm_intermediate**exponent
+
+    def _get_source_cached(self, name):
+        if name not in self._source_cache:
+            self._source_cache[name] = self._time_stage_problem.model.get_source(name)
+
+        return self._source_cache[name]
+
+    @property
+    def residual_history(self):
+        return list(self._solver_recorder.best_residuals)

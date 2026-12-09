@@ -14,6 +14,84 @@ from rkopenmdao.components import ExplicitUnsteadyComponent, ImplicitUnsteadyCom
 # pylint: disable=unused-argument
 
 
+class BlowUpODE(ImplicitUnsteadyComponent):
+    """
+    Nonlinear implicit DIRK stage equation for the ODE:
+
+        dx/dt = a * x**2
+
+    Stage equation:
+
+        k_i = a * (x_n + dt*(s_i + a_ii*k_i))**2
+
+    where:
+        x_n   : state at the beginning of the timestep
+        s_i   : accumulated previous stage contributions
+        dt    : timestep size
+        a_ii  : diagonal Butcher tableau coefficient
+        a     : ODE parameter
+        k_i   : current stage update
+    """
+
+    def setup(self):
+        self.add_input(
+            "x",
+            shape=1,
+            tags=["step_input_var", "x"],
+        )
+        self.add_input(
+            "acc_stages",
+            shape=1,
+            tags=["accumulated_stage_var", "x"],
+        )
+        self.add_input(
+            "param",
+            val=1.0,
+            shape=1,
+            tags=["time_independent_input_var", "param"],
+        )
+
+        self.add_output(
+            "x_stage",
+            shape=1,
+            tags=["stage_output_var", "x"],
+        )
+
+        self.declare_partials("x_stage", "x_stage")
+        self.declare_partials("x_stage", "x")
+        self.declare_partials("x_stage", "acc_stages")
+        self.declare_partials("x_stage", "param")
+
+    def apply_nonlinear(self, inputs, outputs, residuals):
+        dt = self.om_data_exchange.step_size
+        a_ii = self.om_data_exchange.stage_factor
+
+        stage_state = inputs["x"] + dt * (
+            inputs["acc_stages"] + a_ii * outputs["x_stage"]
+        )
+
+        residuals["x_stage"] = outputs["x_stage"] - inputs["param"] * stage_state**2
+
+    def linearize(self, inputs, outputs, partials):
+        dt = self.om_data_exchange.step_size
+        a_ii = self.om_data_exchange.stage_factor
+        param = inputs["param"]
+
+        stage_state = inputs["x"] + dt * (
+            inputs["acc_stages"] + a_ii * outputs["x_stage"]
+        )
+
+        partials["x_stage", "x_stage"] = 1.0 - 2.0 * param * stage_state * dt * a_ii
+        partials["x_stage", "x"] = -2.0 * param * stage_state
+        partials["x_stage", "acc_stages"] = -2.0 * param * stage_state * dt
+        partials["x_stage", "param"] = -(stage_state**2)
+
+
+def blowupode_analytical_solution(time, initial_value, initial_time, param=1.0):
+    """Analytical solution of the ODE dx/dt = param * x**2."""
+    return initial_value / (1.0 - param * initial_value * (time - initial_time))
+
+
 class ODE1dParameter(ExplicitUnsteadyComponent):
     """
     Models the stage of the ODE x' = a * x. The following formula for the stage
