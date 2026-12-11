@@ -16,6 +16,10 @@
 - Added callback to measure wall-clock time of time integration steps.
 - Introduce `TimeIntegrationInterface` to split of OpenMDAO from the time integration routines.
 - Different checkpointing methods now correspond to different time integration classes, instead of being a controller by a member of a single class.
+- `IntegrationConfig.use_adaptive_time_stepping` is now actually honored: non-adaptive runs no longer call the error controller/measurer.
+- `OpenMDAOODE` accepts `primal_only=True` to skip storing per-stage linearization points for integrations that never take derivatives.
+- `DiscretizedODE.compute_update` gained an optional keyword argument `linearization_point_buffer`; implementations that support it write the linearization point into it in place, letting the caller skip a copy. Custom implementations may ignore it (a correct linearization point still has to be returned).
+- Performance: avoid a full state `deepcopy` on every (attempted) time step; reuse scratch/cloned states instead.
 
 ## Version 0.2
 

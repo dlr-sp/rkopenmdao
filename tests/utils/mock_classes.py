@@ -37,7 +37,14 @@ class MockODE(DiscretizedODE):
     for testing code paths that do not depend on actual ODE dynamics.
     """
 
-    def compute_update(self, ode_input, step_size, stage_factor):
+    def compute_update(
+        self,
+        ode_input,
+        step_size,
+        stage_factor,
+        *,
+        linearization_point_buffer=None,
+    ):
         return DiscretizedODEResultState(
             np.zeros(0), np.zeros(0), np.zeros(0), np.zeros(0)
         )

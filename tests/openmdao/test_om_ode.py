@@ -75,6 +75,41 @@ def test_compute_update_linearization_point(result, expected_linearization, requ
     assert result_state.linearization_point == pytest.approx(expected_linearization)
 
 
+def test_compute_update_linearization_point_buffer(identity_openmdao_ode):
+    """Test that a provided linearization point buffer is written in place and
+    returned as the result's linearization point."""
+    buffer = np.zeros(identity_openmdao_ode.get_linearization_point_size())
+    result_state = identity_openmdao_ode.compute_update(
+        DiscretizedODEInputState(np.ones(1), np.ones(1), np.ones(1), 0.0),
+        DELTA_T,
+        0.0,
+        linearization_point_buffer=buffer,
+    )
+    assert result_state.linearization_point is buffer
+    assert buffer == pytest.approx(
+        np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1 + DELTA_T])
+    )
+
+
+def test_compute_update_linearization_point_is_snapshot(identity_openmdao_ode):
+    """Test that a linearization point exported without a buffer stays a valid
+    snapshot after subsequent stage computations."""
+    result_state = identity_openmdao_ode.compute_update(
+        DiscretizedODEInputState(np.ones(1), np.ones(1), np.ones(1), 0.0),
+        DELTA_T,
+        0.0,
+    )
+    snapshot = result_state.linearization_point
+    identity_openmdao_ode.compute_update(
+        DiscretizedODEInputState(np.zeros(1), np.zeros(1), np.zeros(1), 0.0),
+        DELTA_T,
+        0.0,
+    )
+    assert snapshot == pytest.approx(
+        np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1 + DELTA_T])
+    )
+
+
 def test_compute_update_derivative(identity_openmdao_ode, compute_update_output):
     """
     Tests the compute_update_derivative method of the OpenMDAO ODE.

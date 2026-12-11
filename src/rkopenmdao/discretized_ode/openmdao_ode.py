@@ -154,6 +154,8 @@ class OpenMDAOODE(DiscretizedODE):
         ode_input: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        linearization_point_buffer: np.ndarray | None = None,
     ) -> DiscretizedODEResultState:
         """
         Computes the update of one time stage of the wrapped ODE by transferring
@@ -169,13 +171,18 @@ class OpenMDAOODE(DiscretizedODE):
             Step size of the current time step.
         stage_factor: float
             A stage specific factor on the step size.
+        linearization_point_buffer: np.ndarray | None
+            Optional preallocated array into which the linearization point is
+            written in place. If it has the expected size, it is also returned as
+            the linearization point of the result, so callers can skip a copy. If
+            None, a fresh snapshot array is allocated and returned.
 
         Returns
         -------
         ode_result: DiscretizedODEResultState
             Result for the calculation of the time stage.
         """
-        _, outputs, _ = self._time_stage_problem.model.get_nonlinear_vectors()
+        inputs, outputs, _ = self._time_stage_problem.model.get_nonlinear_vectors()
         self._input_state_to_om_vector(
             np.array([ode_input.time]),
             ode_input.step_input,
@@ -197,7 +204,9 @@ class OpenMDAOODE(DiscretizedODE):
             outputs, stage_update, stage_state, independent_output
         )
 
-        linearization_point = self._get_linearization_point()
+        linearization_point = self._get_linearization_point(
+            inputs, outputs, target=linearization_point_buffer
+        )
         return DiscretizedODEResultState(
             stage_update, stage_state, independent_output, linearization_point
         )
@@ -362,11 +371,26 @@ class OpenMDAOODE(DiscretizedODE):
         inputs, outputs, _ = self._time_stage_problem.model.get_nonlinear_vectors()
         return inputs.asarray().size + outputs.asarray().size
 
-    def _get_linearization_point(self) -> np.ndarray:
+    def _get_linearization_point(
+        self,
+        inputs: Vector | None = None,
+        outputs: Vector | None = None,
+        target: np.ndarray | None = None,
+    ) -> np.ndarray:
         """
         Serializes the current input and output vectors of the wrapped OpenMDAO
         problem into a single array representing the linearization point. Returns an
         empty array if the instance was created with primal_only=True.
+
+        Parameters
+        ----------
+        inputs: Vector | None
+            Pre-fetched input vector. Fetched from the problem if None.
+        outputs: Vector | None
+            Pre-fetched output vector. Fetched from the problem if None.
+        target: np.ndarray | None
+            Preallocated array to write the linearization point into. If None, a
+            fresh array is allocated.
 
         Returns
         -------
@@ -374,12 +398,15 @@ class OpenMDAOODE(DiscretizedODE):
             The input and output data of the OpenMDAO problem as one array.
         """
         if self._primal_only:
-            return np.zeros(0)
-        inputs, outputs, _ = self._time_stage_problem.model.get_nonlinear_vectors()
-        serialized_array = np.zeros(inputs.asarray().size + outputs.asarray().size)
-        serialized_array[: inputs.asarray().size] = inputs.asarray(copy=True)
-        serialized_array[inputs.asarray().size :] = outputs.asarray(copy=True)
-        return serialized_array
+            return target if target is not None else np.zeros(0)
+        if inputs is None or outputs is None:
+            inputs, outputs, _ = self._time_stage_problem.model.get_nonlinear_vectors()
+        input_size = inputs.asarray().size
+        if target is None:
+            target = np.zeros(input_size + outputs.asarray().size)
+        target[:input_size] = inputs.asarray()
+        target[input_size:] = outputs.asarray()
+        return target
 
     def _set_linearization_point(
         self,

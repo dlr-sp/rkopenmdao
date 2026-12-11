@@ -1,8 +1,10 @@
-# Core performance findings (not yet implemented)
+# Core performance findings
 
 Profiling of the core implementation (Kaps/SDIRK2, explicit Euler, 2k-20k steps,
 OpenMDAO 3.45.2), performed while implementing the `feature/core-performance`
-changes. Items listed here were measured but intentionally left unimplemented.
+changes. This document tracks findings: the "Already implemented" section
+summarizes what was done, the remaining sections were measured but intentionally
+left unimplemented (or are marked IMPLEMENTED where they were picked up later).
 Line numbers refer to the code at the time of writing.
 
 ## Already implemented (for context)
@@ -22,6 +24,29 @@ Line numbers refer to the code at the time of writing.
   runs skip the error measurer/controller and the retry loop.
 - `OpenMDAOODE(..., primal_only=True)` skips storing per-stage linearization
   points (a further ~14% on the explicit benchmark).
+- Linearization-point export writes directly into the caller's state row via the
+  new `compute_update(..., linearization_point_buffer=...)` argument
+  (details below): ~16% on a large-I/O fixed-step run.
+
+### Linearization-point export (implemented in a follow-up commit)
+
+Formerly, `OpenMDAOODE._get_linearization_point` built a fresh `np.zeros` buffer
+filled via `inputs.asarray(copy=True)` / `outputs.asarray(copy=True)`, and
+`StageOrderedRungeKuttaDiscretization._compute_stage` copied that array a second
+time into `state.linearization_points[stage, :]` (three full serialization
+passes plus three allocations per stage). `DiscretizedODE.compute_update` now
+accepts an optional keyword-only `linearization_point_buffer`; `OpenMDAOODE`
+writes the (non-copying) input/output vector views into it directly, so one
+write remains and the intermediate allocations are gone. Measured with a 480 kB
+linearization point (inner I/O of 60000 doubles): serialization 76.1 us/call ->
+direct row write, whole fixed-step run 564 -> 475 us/step (state size 10000).
+
+Possible follow-up (not done): the linearization point stores both the input
+vector and the output vector, but inputs connected to auto-ivc outputs are
+stored twice (once as auto-ivc output, once as input). Storing a canonical half
+of that redundancy would shrink the points substantially for typical setups,
+but requires care about what exactly must be restored by
+`_set_linearization_point` for differentiated runs.
 
 ## Remaining optimization opportunities
 
@@ -40,17 +65,7 @@ a view) or flat-array slices, then perform slice copies in the hot path.
 Care needed for distributed variables (the view is the local part, which is
 exactly what is written today).
 
-### 2. Linearization-point serialization performs two full copies per stage
-
-`OpenMDAOODE._get_linearization_point` builds a fresh `np.zeros` buffer and
-fills it with `inputs.asarray(copy=True)` and `outputs.asarray(copy=True)`;
-`StageOrderedRungeKuttaDiscretization._compute_stage` then copies that array
-again into `state.linearization_points[stage, :]`. Writing directly into the
-state row (single write, e.g. `row[:n_in] = inputs.asarray()` using non-copying
-`asarray()`) halves the cost. The serialization size is the *full* inner-problem
-I/O per stage, so this matters for large inner models with many stages.
-
-### 3. Forward-mode derivatives re-run the full primal per seed
+### 2. Forward-mode derivatives re-run the full primal per seed
 
 `CheckpointedTimeIntegration._run_step_derivative` calls `_iterate_on_step`
 (a full primal step, including any error-control retries) before every
@@ -65,14 +80,14 @@ state + n_steps * stages * I/O), comparable to `AllCheckpointTimeIntegration`);
 (b) advise users toward rev mode / AllCheckpoint for many-parameter problems.
 Not fixed in this change because it changes the memory profile.
 
-### 4. Per-step `comm.allreduce` in `OpenMDAOODE.compute_state_norm`
+### 3. Per-step `comm.allreduce` in `OpenMDAOODE.compute_state_norm`
 
 `_allreduce_own_intermediate` is always invoked, even when no time-integrated
 quantity is distributed, making every adaptive step a collective sync point in
 MPI runs. Precompute a "has any distributed quantity" flag and skip the
 allreduce when false.
 
-### 5. Misc small per-step allocations
+### 4. Misc small per-step allocations
 
 - `np.roll` in `_roll_step_and_error_history` allocates two temporary arrays per
   accepted step (size 2 each) — replaceable by manual shifts.
@@ -111,6 +126,7 @@ allreduce when false.
 | --- | --- | --- |
 | explicit Euler, 5000 steps, state 1000 | 1.336 s | 0.867 s (`primal_only=True`: 0.774 s) |
 | explicit Euler, 20000 scalar steps | 171 us/step | 97 us/step |
+| explicit Euler, 2000 steps, state 10000 (480 kB lin. points) | 564 us/step | 475 us/step |
 | pytest tests/test_checkpointed_time_integration.py | 233 s | 164-177 s |
 
 All values reproduce the original final states bit-for-bit (fixed-step paths are

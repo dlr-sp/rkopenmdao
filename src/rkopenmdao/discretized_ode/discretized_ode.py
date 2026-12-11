@@ -2,6 +2,8 @@
 
 from abc import ABC, abstractmethod
 
+import numpy as np
+
 from rkopenmdao.states import (
     DiscretizedODEInputState,
     DiscretizedODEResultState,
@@ -20,6 +22,8 @@ class DiscretizedODE(ABC):
         ode_input: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        linearization_point_buffer: np.ndarray | None = None,
     ) -> DiscretizedODEResultState:
         """
         Given the information from the start of the time step and stage, as well as time
@@ -37,6 +41,13 @@ class DiscretizedODE(ABC):
             Step size of the current time step
         stage_factor: float
             A stage specific factor on the step size
+        linearization_point_buffer: np.ndarray | None
+            Optional preallocated array in which implementations that support it must
+            store the linearization point in place, and which they must then also
+            return as the linearization point of the result (allowing callers to skip
+            an extra copy). Implementations that do not support in-place export may
+            ignore the buffer, but still need to return a valid linearization point,
+            which the caller will then copy into the buffer.
 
         Returns
         -------

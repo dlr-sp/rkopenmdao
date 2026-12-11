@@ -373,19 +373,20 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
             independent_input=time_discretization_state.independent_inputs,
             time=time_discretization_state.stage_times[stage],
         )
+        linearization_point_row = time_discretization_state.linearization_points[stage]
         ode_result = ode.compute_update(
             ode_input,
             step_size,
             self.butcher_tableau.butcher_matrix[stage, stage],
+            linearization_point_buffer=linearization_point_row,
         )
         time_discretization_state.stage_updates[stage, :] = ode_result.stage_update
         time_discretization_state.stage_states[stage, :] = ode_result.stage_state
         time_discretization_state.stage_independent_outputs[stage, :] = (
             ode_result.independent_output
         )
-        time_discretization_state.linearization_points[stage, :] = (
-            ode_result.linearization_point
-        )
+        if ode_result.linearization_point is not linearization_point_row:
+            linearization_point_row[:] = ode_result.linearization_point
         return time_discretization_state
 
     def _compute_stage_derivative(
