@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass, field
 from collections.abc import Callable
-from copy import deepcopy
 import warnings
 
 import numpy as np
@@ -219,7 +218,7 @@ class PyrevolveTimeIntegration(CheckpointedTimeIntegration):
         The checkpointing strategy stores intermediate states as determined by
         the 'n_checkpoints' option and the number of time steps.
         """
-        self._cached_input = deepcopy(initial_state)
+        self._cached_input.set(initial_state)
         self._revolver = self._revolver_class_type(**self.revolver_options)
         self._revolver.fwd_operator.time_integration_state.set(initial_state)
         self._revolver.fwd_operator.apply(t_start=-1, t_end=0)

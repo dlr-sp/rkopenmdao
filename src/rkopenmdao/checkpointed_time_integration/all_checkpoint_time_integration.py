@@ -1,7 +1,6 @@
 """Full storage checkpointing strategy for reverse-mode integration."""
 
 from collections import deque
-from copy import deepcopy
 from dataclasses import dataclass, field
 
 from rkopenmdao.checkpointed_time_integration.checkpointed_time_integration import (
@@ -65,7 +64,9 @@ class AllCheckpointTimeIntegration(CheckpointedTimeIntegration):
         ):
             iteration += 1
             self._run_step(iteration, initial_state)
-            self._storage.append(deepcopy(initial_state))
+            stored_state = self.create_empty_primal_integration_state()
+            stored_state.set(initial_state)
+            self._storage.append(stored_state)
         return [initial_state]
 
     def integrate_adjoint_derivative(

@@ -173,7 +173,7 @@ class RungeKuttaDiscretizationState(TimeDiscretizationStateInterface):
         number_of_stages = len(state_dict["linearization_points"])
         state = cls(
             ode_state_size=state_dict["final_state"].size,
-            independent_input_size=state_dict["independent_input"],
+            independent_input_size=state_dict["independent_input"].size,
             independent_output_size=state_dict["stage_0"]["independent_output"].size,
             number_of_stages=number_of_stages,
             linearization_point_size=state_dict["linearization_points"].shape[1],
@@ -246,6 +246,21 @@ class EmbeddedRungeKuttaDiscretizationState(RungeKuttaDiscretizationState):
     embedded_state: np.ndarray
     error_estimate: np.ndarray
 
+    def set(self, other: EmbeddedRungeKuttaDiscretizationState):
+        """
+        Sets the contents of this state to the contents of other, including the
+        embedded state and error estimate of the embedded scheme.
+
+        Parameters
+        ----------
+        other: EmbeddedRungeKuttaDiscretizationState
+            State that contains the data copied over into the internal
+            structures.
+        """
+        super().set(other)
+        self.embedded_state[:] = other.embedded_state[:]
+        self.error_estimate[:] = other.error_estimate[:]
+
     def __init__(
         self,
         *,
@@ -310,8 +325,9 @@ class EmbeddedRungeKuttaDiscretizationState(RungeKuttaDiscretizationState):
             Dictionary from which a discretization state is created.
         """
         state = super().from_dict(state_dict)
-        state.embedded_state = state_dict["embedded_dict"]
+        state.embedded_state = state_dict["embedded_state"]
         state.error_estimate = state_dict["error_estimate"]
+        return state
 
     def __eq__(self, other: RungeKuttaDiscretizationState):
         """Returns True if the other state holds the same content."""

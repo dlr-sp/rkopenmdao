@@ -48,6 +48,9 @@ class OpenMDAOODE(DiscretizedODE):
         List of excluded quantities during calculation of norms. By default None.
     norm_order: Union[float, str]
         Order used for the norm. By default 2, resulting in the euclidean norm.
+    primal_only: bool
+        If True, no linearization points are stored during stage evaluations, which
+        saves memory and copies when no derivative computations are used.
 
 
     Attributes
@@ -64,6 +67,7 @@ class OpenMDAOODE(DiscretizedODE):
     _om_run_solve_linear: Callable[[str], None]
     _norm_exclusions: list
     _norm_order: Union[float, str]
+    _primal_only: bool
 
     def __init__(
         self,
@@ -72,6 +76,7 @@ class OpenMDAOODE(DiscretizedODE):
         independent_input_quantities: Optional[list] = None,
         norm_exclusions: Optional[list] = None,
         norm_order: Union[float, str] = 2.0,
+        primal_only: bool = False,
     ):
         """
         Initializes the discretized ODE by wrapping the passed OpenMDAO problem,
@@ -93,7 +98,12 @@ class OpenMDAOODE(DiscretizedODE):
             List of quantities excluded during calculation of norms.
         norm_order: Union[float, str]
             Order used for the norm.
+        primal_only: bool
+            If True, no linearization points are stored during stage evaluations.
+            This saves memory and per-stage copies for integrations that never use
+            derivative computations, but makes differentiated evaluations raise.
         """
+        self._primal_only = primal_only
         self._time_stage_problem = time_stage_problem
         # We need setup to be finished
         self._time_stage_problem.setup()
@@ -222,6 +232,7 @@ class OpenMDAOODE(DiscretizedODE):
             Result perturbation for the calculation of the derivative of the time
             stage.
         """
+        self._check_differentiable()
         self._set_linearization_point(ode_input_perturbation.linearization_point)
         self._om_data_exchange.step_size = step_size
         self._om_data_exchange.stage_factor = stage_factor
@@ -282,6 +293,7 @@ class OpenMDAOODE(DiscretizedODE):
             Input perturbation for the calculation of the adjoint derivative of the
             time stage.
         """
+        self._check_differentiable()
         self._set_linearization_point(ode_result_perturbation.linearization_point)
         self._om_data_exchange.step_size = step_size
         self._om_data_exchange.stage_factor = stage_factor
@@ -317,6 +329,18 @@ class OpenMDAOODE(DiscretizedODE):
             step_input_pert, stage_input_pert, independent_input_pert, time_pert_arr[0]
         )
 
+    def _check_differentiable(self) -> None:
+        """
+        Raises a RuntimeError if the instance was created with primal_only=True, as
+        differentiated evaluations require stored linearization points.
+        """
+        if self._primal_only:
+            raise RuntimeError(
+                "Cannot compute derivative of an OpenMDAOODE created with "
+                "primal_only=True. Create it with primal_only=False to enable "
+                "differentiated evaluations."
+            )
+
     def get_state_size(self) -> int:
         """Returns the size of the state vector to be time integrated."""
         return self.time_integration_metadata.time_integration_array_size
@@ -332,20 +356,25 @@ class OpenMDAOODE(DiscretizedODE):
 
     def get_linearization_point_size(self) -> int:
         """Returns the combined size of the input and output vectors of the wrapped
-        OpenMDAO problem."""
+        OpenMDAO problem. Zero if the instance was created with primal_only=True."""
+        if self._primal_only:
+            return 0
         inputs, outputs, _ = self._time_stage_problem.model.get_nonlinear_vectors()
         return inputs.asarray().size + outputs.asarray().size
 
     def _get_linearization_point(self) -> np.ndarray:
         """
         Serializes the current input and output vectors of the wrapped OpenMDAO
-        problem into a single array representing the linearization point.
+        problem into a single array representing the linearization point. Returns an
+        empty array if the instance was created with primal_only=True.
 
         Returns
         -------
         linearization_point: np.ndarray
             The input and output data of the OpenMDAO problem as one array.
         """
+        if self._primal_only:
+            return np.zeros(0)
         inputs, outputs, _ = self._time_stage_problem.model.get_nonlinear_vectors()
         serialized_array = np.zeros(inputs.asarray().size + outputs.asarray().size)
         serialized_array[: inputs.asarray().size] = inputs.asarray(copy=True)

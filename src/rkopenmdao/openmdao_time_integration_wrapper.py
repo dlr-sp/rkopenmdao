@@ -1,7 +1,6 @@
 """Base implementation of a time integration as an OpenMDAO component."""
 
 from abc import ABC, abstractmethod
-from copy import deepcopy
 
 import openmdao.api as om
 from openmdao.vectors.vector import Vector
@@ -30,7 +29,10 @@ class OpenMDAOTimeIntegrationWrapper(om.ExplicitComponent, ABC):
         starting_values = self._get_starting_values_from_inputs(inputs)
         state = self._time_integrator.starting_scheme(starting_values)
         state = self._time_integrator.integrate(state)
-        self._cached_final_state = deepcopy(state[-1])
+        self._cached_final_state = (
+            self._time_integrator.create_empty_primal_integration_state()
+        )
+        self._cached_final_state.set(state[-1])
         finalization_values = self._time_integrator.finalization_scheme(state[-1])
         self._get_outputs_from_finalization_values(finalization_values, outputs)
 

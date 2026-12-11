@@ -1,7 +1,6 @@
 """Base class for checkpointed time integration implementations."""
 
 from __future__ import annotations
-from copy import deepcopy
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -15,7 +14,12 @@ from rkopenmdao.integration_config import IntegrationConfig
 from rkopenmdao.time_discretization.time_discretization_scheme_interface import (
     TimeDiscretizationSchemeInterface,
 )
-from rkopenmdao.states import TimeIntegrationState, StartingValues, FinalizationValues
+from rkopenmdao.states import (
+    TimeIntegrationState,
+    TimeDiscretizationStateInterface,
+    StartingValues,
+    FinalizationValues,
+)
 from rkopenmdao.time_integration_interface import (
     TimeIntegrationInterface,
 )
@@ -102,6 +106,10 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
 
     error_controller: ErrorController = field(default_factory=lambda: pseudo(1))
     error_measurer: ErrorMeasurer = field(default_factory=SimpleErrorMeasurer)
+
+    _step_scratch_state: TimeDiscretizationStateInterface | None = field(
+        init=False, repr=False, compare=False, default=None
+    )
 
     def create_empty_primal_integration_state(self) -> TimeIntegrationState:
         """
@@ -337,12 +345,126 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
                 self.time_discretization_scheme,
             )
 
+    def _get_step_scratch_state(self) -> TimeDiscretizationStateInterface:
+        """
+        Returns a scratch discretization state for tentative step computations.
+
+        The scratch state is created once (lazily) with sizes matching the ODE
+        and reused across steps, avoiding a full state copy per step attempt.
+
+        Returns
+        -------
+        TimeDiscretizationStateInterface
+            Reusable scratch state for tentative steps.
+        """
+        if self._step_scratch_state is None:
+            self._step_scratch_state = (
+                self.time_discretization_scheme.create_empty_discretization_state(
+                    self.ode
+                )
+            )
+        return self._step_scratch_state
+
+    @staticmethod
+    def _roll_step_and_error_history(
+        time_integration_state: TimeIntegrationState,
+        step_size: float,
+        error_measure: float,
+    ) -> None:
+        """
+        Records the given step size and error measure as most recent entries of
+        the step size and error history windows of the integration state.
+
+        Parameters
+        ----------
+        time_integration_state : TimeIntegrationState
+            State whose history windows are updated in-place.
+        step_size : float
+            Accepted step size to record.
+        error_measure : float
+            Error measure of the accepted step to record.
+        """
+        new_step_size_history = np.roll(time_integration_state.step_size_history, 1)
+        new_step_size_history[0] = step_size
+        new_error_history = np.roll(time_integration_state.error_history, 1)
+        new_error_history[0] = error_measure
+        time_integration_state.step_size_history[:] = new_step_size_history
+        time_integration_state.error_history[:] = new_error_history
+
     def _iterate_on_step(
         self,
         time_integration_state: TimeIntegrationState,
     ) -> None:
         """
         Core logic for advancing the solution by one time step.
+
+        Dispatches to the adaptive or fixed step size implementation, depending
+        on the ``use_adaptive_time_stepping`` flag of the integration config.
+
+        Parameters
+        ----------
+        time_integration_state : TimeIntegrationState
+            The state to advance. Modified in-place:
+            - discretization_state: Updated to new time level
+            - step_size_suggestion: Updated with new suggestion for next step
+              (adaptive stepping only)
+            - step_size_history: Updated with most recent accepted step size
+            - error_history: Updated with most recent error measure
+        """
+        if self.time_integration_config.use_adaptive_time_stepping:
+            self._iterate_on_step_adaptive(time_integration_state)
+        else:
+            self._iterate_on_step_fixed(time_integration_state)
+
+    def _iterate_on_step_fixed(
+        self,
+        time_integration_state: TimeIntegrationState,
+    ) -> None:
+        """
+        Advances the solution by one fixed-size time step.
+
+        Computes a single tentative step on a reused scratch state without
+        invoking the error controller. If the termination criterion supports it,
+        the step size is clipped to the remaining simulation time so the final
+        time is hit exactly. The step size suggestion stays untouched.
+
+        Parameters
+        ----------
+        time_integration_state : TimeIntegrationState
+            The state to advance. Modified in-place.
+        """
+        criterion = self.time_integration_config.termination_criterion
+        scheme = self.time_discretization_scheme
+        step_size = time_integration_state.step_size_suggestion[0]
+        if hasattr(criterion, "remaining_time"):
+            step_size = min(
+                step_size,
+                criterion.remaining_time(
+                    time_integration_state.discretization_state.final_time[0]
+                ),
+            )
+        scratch = self._get_step_scratch_state()
+        scratch.set(time_integration_state.discretization_state)
+        scratch = scheme.compute_step(self.ode, scratch, step_size)
+        self._step_scratch_state = scratch
+        ode_error_estimate = scheme.get_ode_error_estimate(self.ode, scratch, step_size)
+        if ode_error_estimate:
+            ode_state = scheme.get_ode_state(self.ode, scratch, step_size)
+            error_measure = self.error_measurer.get_measure(
+                ode_error_estimate, ode_state, self.ode
+            )
+            self._roll_step_and_error_history(
+                time_integration_state, step_size, error_measure
+            )
+        time_integration_state.discretization_state.set(scratch)
+
+    def _iterate_on_step_adaptive(
+        self,
+        time_integration_state: TimeIntegrationState,
+    ) -> None:
+        """
+        Core logic for advancing the solution by one time step with adaptive
+        step size control.
 
         This method implements the adaptive time stepping algorithm:
         1. Tentative step computation using the time discretization scheme
@@ -353,6 +475,8 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
 
         The method may iterate multiple times if the step is rejected, adjusting
         the step size suggestion each time until acceptance or a stall threshold.
+        Tentative steps are computed on a reused scratch state instead of a deep
+        copy, which is restored from the integration state before every attempt.
 
         Parameters
         ----------
@@ -365,26 +489,17 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
         """
         criterion = self.time_integration_config.termination_criterion
         scheme = self.time_discretization_scheme
+        scratch = self._get_step_scratch_state()
 
         stall_counter = 0
         while True:
-            temp_discretization_state = deepcopy(
-                time_integration_state.discretization_state
-            )
-            temp_discretization_state = self.time_discretization_scheme.compute_step(
-                self.ode,
-                temp_discretization_state,
-                time_integration_state.step_size_suggestion[0],
-            )
-            ode_state = self.time_discretization_scheme.get_ode_state(
-                self.ode,
-                temp_discretization_state,
-                time_integration_state.step_size_suggestion[0],
-            )
-            ode_error_estimate = self.time_discretization_scheme.get_ode_error_estimate(
-                self.ode,
-                temp_discretization_state,
-                time_integration_state.step_size_suggestion[0],
+            step_size = time_integration_state.step_size_suggestion[0]
+            scratch.set(time_integration_state.discretization_state)
+            scratch = scheme.compute_step(self.ode, scratch, step_size)
+            self._step_scratch_state = scratch
+            ode_state = scheme.get_ode_state(self.ode, scratch, step_size)
+            ode_error_estimate = scheme.get_ode_error_estimate(
+                self.ode, scratch, step_size
             )
             if ode_error_estimate:
                 error_measure = self.error_measurer.get_measure(
@@ -393,15 +508,10 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
             else:
                 error_measure = 0.0
 
-            if hasattr(
-                self.time_integration_config.termination_criterion,
-                "remaining_time",
-            ):
+            if hasattr(criterion, "remaining_time"):
                 remaining_time = criterion.remaining_time(
                     scheme.time_discretization_finalization_scheme(
-                        self.ode,
-                        temp_discretization_state,
-                        time_integration_state.step_size_suggestion[0],
+                        self.ode, scratch, step_size
                     ).final_time
                 )
             else:
@@ -409,7 +519,7 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
 
             error_controller_status = self.error_controller(
                 error_measure=error_measure,
-                delta_t=time_integration_state.step_size_suggestion[0],
+                delta_t=step_size,
                 remaining_time=remaining_time,
                 error_history=time_integration_state.error_history,
                 step_size_history=time_integration_state.step_size_history,
@@ -423,16 +533,15 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
             )
 
         if ode_error_estimate:
-            new_step_size_history = np.roll(time_integration_state.step_size_history, 1)
-            new_step_size_history[0] = time_integration_state.step_size_suggestion[0]
-            new_error_history = np.roll(time_integration_state.error_history, 1)
-            new_error_history[0] = error_measure
-            time_integration_state.step_size_history[:] = new_step_size_history
-            time_integration_state.error_history[:] = new_error_history
+            self._roll_step_and_error_history(
+                time_integration_state,
+                time_integration_state.step_size_suggestion[0],
+                error_measure,
+            )
         time_integration_state.step_size_suggestion[0] = (
             error_controller_status.step_size_suggestion
         )
-        time_integration_state.discretization_state.set(temp_discretization_state)
+        time_integration_state.discretization_state.set(scratch)
 
     def starting_scheme(self, starting_values: StartingValues) -> TimeIntegrationState:
         """

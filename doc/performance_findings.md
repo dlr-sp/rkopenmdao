@@ -1,0 +1,114 @@
+# Core performance findings (not yet implemented)
+
+Profiling of the core implementation (Kaps/SDIRK2, explicit Euler, 2k-20k steps,
+OpenMDAO 3.45.2), performed while implementing the `feature/core-performance`
+changes. Items listed here were measured but intentionally left unimplemented.
+Line numbers refer to the code at the time of writing.
+
+## Already implemented (for context)
+
+- Per-step `deepcopy` of the discretization state replaced by a reused scratch
+  state in `CheckpointedTimeIntegration._iterate_on_step` (the dominant cost:
+  ~28% of an explicit fixed-step run; measured 1.34 s -> 0.98 s for 5000 steps
+  with a state of size 1000, scalar trivial ODE 171 -> 139 us/step) and by
+  clone-via-`set()` in `AllCheckpointTimeIntegration.integrate`,
+  `OpenMDAOTimeIntegrationWrapper.compute` and `PyrevolveTimeIntegration.integrate`.
+- `IntegrationConfig.use_adaptive_time_stepping` is now honored: fixed-step runs
+  skip the error measurer/controller and retry loop (fast path in
+  `_iterate_on_step_fixed`).
+- `OpenMDAOODE(..., primal_only=True)` skips storing per-stage linearization
+  points (a further ~14% on the explicit benchmark).
+
+## Remaining optimization opportunities
+
+### 1. Per-stage data transfer via `model.get_source` and `Vector.__getitem__`
+
+`OpenMDAOODE._input_state_to_om_vector`, `_om_vector_to_output_state`,
+`_om_vector_to_input_state` and `_output_state_to_om_vector` resolve
+`self._time_stage_problem.model.get_source(...)` and use string-keyed
+`Vector.__getitem__/__setitem__` on **every stage of every step**. In cProfile
+this is ~6% of wall time for a single-quantity problem (name lookups plus
+OpenMDAO `set_var`/`prom_or_rel2abs` machinery).
+
+Fix: after `final_setup()`, resolve each quantity's source once and cache the
+underlying numpy views (e.g. `outputs[src]` returned by `Vector.__getitem__` is
+a view) or flat-array slices, then perform slice copies in the hot path.
+Care needed for distributed variables (the view is the local part, which is
+exactly what is written today).
+
+### 2. Linearization-point serialization performs two full copies per stage
+
+`OpenMDAOODE._get_linearization_point` builds a fresh `np.zeros` buffer and
+fills it with `inputs.asarray(copy=True)` and `outputs.asarray(copy=True)`;
+`StageOrderedRungeKuttaDiscretization._compute_stage` then copies that array
+again into `state.linearization_points[stage, :]`. Writing directly into the
+state row (single write, e.g. `row[:n_in] = inputs.asarray()` using non-copying
+`asarray()`) halves the cost. The serialization size is the *full* inner-problem
+I/O per stage, so this matters for large inner models with many stages.
+
+### 3. Forward-mode derivatives re-run the full primal per seed
+
+`CheckpointedTimeIntegration._run_step_derivative` calls `_iterate_on_step`
+(a full primal step, including any error-control retries) before every
+`compute_step_derivative`. Consequently each forward-mode `compute_jacvec_product`
+call (i.e. each seed in `compute_totals`) costs roughly primal + jacvec.
+Measured: OpenMDAO selected fwd mode for a 2-of/2-wrt Kaps problem, taking
+24.5 s vs 5.7 s for the primal.
+
+Options: (a) cache per-step primal states during `OpenMDAOTimeIntegrationWrapper.compute`
+(the linearization points are already stored per step; memory cost O(n_steps *
+state + n_steps * stages * I/O), comparable to `AllCheckpointTimeIntegration`);
+(b) advise users toward rev mode / AllCheckpoint for many-parameter problems.
+Not fixed in this change because it changes the memory profile.
+
+### 4. Per-step `comm.allreduce` in `OpenMDAOODE.compute_state_norm`
+
+`_allreduce_own_intermediate` is always invoked, even when no time-integrated
+quantity is distributed, making every adaptive step a collective sync point in
+MPI runs. Precompute a "has any distributed quantity" flag and skip the
+allreduce when false.
+
+### 5. Misc small per-step allocations
+
+- `np.roll` in `_roll_step_and_error_history` allocates two temporary arrays per
+  accepted step (size 2 each) — replaceable by manual shifts.
+- `_accumulate_stages` allocates `np.zeros` for stage 0; `_accumulate_step`
+  returns temporaries (`start_state + einsum(...)` instead of writing into
+  `final_state` with `out=`); `get_ode_state` allocates a
+  `final_state - start_state` temporary per step attempt.
+- `StageOrderedRungeKuttaDiscretization._compute_final_independent_outputs`
+  (and its derivative versions) allocate zero arrays every step although the
+  target slices are already zero at initialization.
+- `OpenMDAOODE.compute_update` allocates `stage_update`/`stage_state`/
+  `independent_output` arrays per stage; writing through into
+  `state.stage_updates[stage]` slices would avoid allocate-then-copy.
+- `error_controller.ErrorController._run` emits `warnings.warn` on every step
+  when `error_measure == 0` (deduplicated by the default warning filter, but
+  expensive under `pytest -W always` or `-W error`).
+
+## Bugs found and fixed alongside
+
+- `EmbeddedRungeKuttaDiscretizationState.set` did not copy `embedded_state` or
+  `error_estimate` (silently stale data after every accepted step and in
+  pyRevolve checkpoint round-trips).
+- `EmbeddedRungeKuttaDiscretizationState.from_dict` read key
+  `"embedded_dict"` (never written) and never returned the state.
+- `RungeKuttaDiscretizationState.from_dict` passed an array to the integer
+  parameter `independent_input_size`.
+- `TimeIntegrationState.from_dict` put a scalar into the `step_size_suggestion`
+  ndarray field.
+- For non-embedded schemes, `step_size_history`/`error_history` were never
+  updated (they are now rolled in the fixed-step path as well, matching the
+  embedded behavior; the adaptive path is unchanged).
+
+## Benchmark summary
+
+| benchmark | before | after |
+| --- | --- | --- |
+| explicit Euler, 5000 steps, state 1000 | 1.336 s | 0.982 s (`primal_only=True`: 0.841 s) |
+| explicit Euler, 20000 scalar steps | 171 us/step | 111 us/step (`primal_only=True`) |
+| pytest tests/test_checkpointed_time_integration.py | 233 s | 177 s |
+
+All values reproduce the original final states bit-for-bit (fixed-step paths are
+mathematically identical; adaptive path verified against the step-size
+regression data and cross-version comparison of fixed-step + final-time runs).

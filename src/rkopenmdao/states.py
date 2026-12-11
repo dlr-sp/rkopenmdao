@@ -90,7 +90,7 @@ class FinalizationValues:
 
     final_time: float
     final_values: np.ndarray
-    final_independent_outputs: np.ndarray # Not implemented yet.
+    final_independent_outputs: np.ndarray  # Not implemented yet.
 
 
 @dataclass
@@ -233,7 +233,7 @@ class TimeIntegrationState:
             discretization_state_type.from_dict(
                 time_state_dict["discretization_state"]
             ),
-            time_state_dict["step_size_suggestion"][0],
+            np.array([time_state_dict["step_size_suggestion"][0]]),
             time_state_dict["step_size_history"],
             time_state_dict["error_history"],
         )
