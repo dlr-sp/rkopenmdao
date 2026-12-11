@@ -7,15 +7,19 @@ Line numbers refer to the code at the time of writing.
 
 ## Already implemented (for context)
 
-- Per-step `deepcopy` of the discretization state replaced by a reused scratch
-  state in `CheckpointedTimeIntegration._iterate_on_step` (the dominant cost:
-  ~28% of an explicit fixed-step run; measured 1.34 s -> 0.98 s for 5000 steps
-  with a state of size 1000, scalar trivial ODE 171 -> 139 us/step) and by
-  clone-via-`set()` in `AllCheckpointTimeIntegration.integrate`,
-  `OpenMDAOTimeIntegrationWrapper.compute` and `PyrevolveTimeIntegration.integrate`.
-- `IntegrationConfig.use_adaptive_time_stepping` is now honored: fixed-step runs
-  skip the error measurer/controller and retry loop (fast path in
-  `_iterate_on_step_fixed`).
+- Per-step `deepcopy` of the discretization state removed (it was the dominant
+  cost: ~28% of an explicit fixed-step run; measured 1.34 s -> 0.87 s for 5000
+  steps with a state of size 1000, scalar trivial ODE 171 -> 97 us/step):
+  - Adaptive path (`CheckpointedTimeIntegration._iterate_on_step`): tentative
+    steps run on a reused scratch state (restored via `set()` before each
+    attempt) instead of a deep copy per attempt.
+  - Non-adaptive path (`_compute_single_step`): the step is computed directly
+    on the state; no copy is needed at all since the step cannot be repeated.
+  - State snapshots in `AllCheckpointTimeIntegration.integrate`,
+    `OpenMDAOTimeIntegrationWrapper.compute` and
+    `PyrevolveTimeIntegration.integrate` use clone-via-`set()`.
+- `IntegrationConfig.use_adaptive_time_stepping` is now honored: non-adaptive
+  runs skip the error measurer/controller and the retry loop.
 - `OpenMDAOODE(..., primal_only=True)` skips storing per-stage linearization
   points (a further ~14% on the explicit benchmark).
 
@@ -105,9 +109,9 @@ allreduce when false.
 
 | benchmark | before | after |
 | --- | --- | --- |
-| explicit Euler, 5000 steps, state 1000 | 1.336 s | 0.982 s (`primal_only=True`: 0.841 s) |
-| explicit Euler, 20000 scalar steps | 171 us/step | 111 us/step (`primal_only=True`) |
-| pytest tests/test_checkpointed_time_integration.py | 233 s | 177 s |
+| explicit Euler, 5000 steps, state 1000 | 1.336 s | 0.867 s (`primal_only=True`: 0.774 s) |
+| explicit Euler, 20000 scalar steps | 171 us/step | 97 us/step |
+| pytest tests/test_checkpointed_time_integration.py | 233 s | 164-177 s |
 
 All values reproduce the original final states bit-for-bit (fixed-step paths are
 mathematically identical; adaptive path verified against the step-size

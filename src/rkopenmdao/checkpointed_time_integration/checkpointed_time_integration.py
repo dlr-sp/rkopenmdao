@@ -233,7 +233,8 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
 
         See Also
         --------
-        _iterate_on_step : Core step advancement logic without callbacks
+        _compute_single_step : Step advancement without error control
+        _iterate_on_step : Core step advancement logic with adaptive stepping
         """
         for callback in self.integrate_callbacks:
             callback.before_iteration(
@@ -242,7 +243,10 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
                 self.ode,
                 self.time_discretization_scheme,
             )
-        self._iterate_on_step(time_integration_state)
+        if self.time_integration_config.use_adaptive_time_stepping:
+            self._iterate_on_step(time_integration_state)
+        else:
+            self._compute_single_step(time_integration_state)
         for callback in self.integrate_callbacks:
             callback.after_iteration(
                 iteration,
@@ -282,7 +286,10 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
                 self.ode,
                 self.time_discretization_scheme,
             )
-        self._iterate_on_step(time_integration_state)
+        if self.time_integration_config.use_adaptive_time_stepping:
+            self._iterate_on_step(time_integration_state)
+        else:
+            self._compute_single_step(time_integration_state)
         time_integration_state_perturbations.discretization_state.set(
             self.time_discretization_scheme.compute_step_derivative(
                 self.ode,
@@ -391,42 +398,19 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
         time_integration_state.step_size_history[:] = new_step_size_history
         time_integration_state.error_history[:] = new_error_history
 
-    def _iterate_on_step(
+    def _compute_single_step(
         self,
         time_integration_state: TimeIntegrationState,
     ) -> None:
         """
-        Core logic for advancing the solution by one time step.
+        Advances the solution by one time step without error control, as used
+        when ``use_adaptive_time_stepping`` is deactivated.
 
-        Dispatches to the adaptive or fixed step size implementation, depending
-        on the ``use_adaptive_time_stepping`` flag of the integration config.
-
-        Parameters
-        ----------
-        time_integration_state : TimeIntegrationState
-            The state to advance. Modified in-place:
-            - discretization_state: Updated to new time level
-            - step_size_suggestion: Updated with new suggestion for next step
-              (adaptive stepping only)
-            - step_size_history: Updated with most recent accepted step size
-            - error_history: Updated with most recent error measure
-        """
-        if self.time_integration_config.use_adaptive_time_stepping:
-            self._iterate_on_step_adaptive(time_integration_state)
-        else:
-            self._iterate_on_step_fixed(time_integration_state)
-
-    def _iterate_on_step_fixed(
-        self,
-        time_integration_state: TimeIntegrationState,
-    ) -> None:
-        """
-        Advances the solution by one fixed-size time step.
-
-        Computes a single tentative step on a reused scratch state without
-        invoking the error controller. If the termination criterion supports it,
-        the step size is clipped to the remaining simulation time so the final
-        time is hit exactly. The step size suggestion stays untouched.
+        The step is computed directly on the discretization state of the
+        integration state, since no repetition of the step can occur. If the
+        termination criterion supports it, the step size is clipped to the
+        remaining simulation time so the final time is hit exactly. The step
+        size suggestion stays untouched.
 
         Parameters
         ----------
@@ -435,30 +419,27 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
         """
         criterion = self.time_integration_config.termination_criterion
         scheme = self.time_discretization_scheme
+        discretization_state = time_integration_state.discretization_state
         step_size = time_integration_state.step_size_suggestion[0]
         if hasattr(criterion, "remaining_time"):
             step_size = min(
                 step_size,
-                criterion.remaining_time(
-                    time_integration_state.discretization_state.final_time[0]
-                ),
+                criterion.remaining_time(discretization_state.final_time[0]),
             )
-        scratch = self._get_step_scratch_state()
-        scratch.set(time_integration_state.discretization_state)
-        scratch = scheme.compute_step(self.ode, scratch, step_size)
-        self._step_scratch_state = scratch
-        ode_error_estimate = scheme.get_ode_error_estimate(self.ode, scratch, step_size)
+        scheme.compute_step(self.ode, discretization_state, step_size)
+        ode_error_estimate = scheme.get_ode_error_estimate(
+            self.ode, discretization_state, step_size
+        )
         if ode_error_estimate:
-            ode_state = scheme.get_ode_state(self.ode, scratch, step_size)
+            ode_state = scheme.get_ode_state(self.ode, discretization_state, step_size)
             error_measure = self.error_measurer.get_measure(
                 ode_error_estimate, ode_state, self.ode
             )
             self._roll_step_and_error_history(
                 time_integration_state, step_size, error_measure
             )
-        time_integration_state.discretization_state.set(scratch)
 
-    def _iterate_on_step_adaptive(
+    def _iterate_on_step(
         self,
         time_integration_state: TimeIntegrationState,
     ) -> None:
