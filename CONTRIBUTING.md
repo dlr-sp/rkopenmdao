@@ -43,3 +43,10 @@ Only working code should be pushed.
 
 Before a change can be accepted into the main branch, a review has to take place.
 This review shall make sure that the above guidelines are fulfilled, as well as ensure a reasonable technical quality of the code.
+
+## AI Usage Guidelines
+
+Use of AI-based and/or agentic tooling for development of new features is allowed, as long as the resultant code is double checked
+manually before declaring a pull request as ready. Low quality pull requests are subject to be closed without further discussion.
+
+Reviews for pull requests are required to be 100% manual.
