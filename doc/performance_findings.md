@@ -179,3 +179,35 @@ under `pytest -W always` or `-W error`).
 All values reproduce the original final states bit-for-bit (fixed-step paths are
 mathematically identical; adaptive path verified against the step-size
 regression data and cross-version comparison of fixed-step + final-time runs).
+
+## Combined impact vs `main`
+
+The staged table above lists each step's own micro-benchmark. The numbers below
+are the end-to-end effect of the whole `feature/core-performance` branch versus
+its merge base with `main` (`1a67c2e`), all from one self-contained benchmark
+script, best of 3 per tree, HEAD and `main` runs interleaved to cancel machine
+drift, with the final state verified to match `main` to 15 digits for every
+scenario (bit-for-bit for the fixed-step paths; the adaptive final state is also
+identical — the history bug the branch fixes never affected the adaptive path).
+
+| scenario | `main` | branch | speedup |
+| --- | --- | --- | --- |
+| explicit Euler, scalar state, 20000 steps | 3.26 s | 1.51 s | 2.17x |
+| explicit Euler, state 1000, 5000 steps | 1.31 s | 0.65 s | 2.10x |
+| explicit Euler, state 10000, 2000 steps | 1.65 s | 0.79 s | 2.02x |
+| Kaps SDIRK2 fixed, 2000 steps (implicit solve dominates) | 5.66 s | 5.58 s | 1.03x |
+| Kaps adaptive Heun-Euler, single process | 3.01 s | 2.82 s | 1.02x |
+| Kaps adaptive Heun-Euler, 2 MPI ranks | 3.22 s | 3.14 s | 1.02x |
+| AllCheckpoint Kaps fwd x2 seeds (derivatives) | 24.9 s | 11.6 s | 2.09x |
+| AllCheckpoint Kaps adjoint x1 seed | 7.22 s | 7.13 s | 1.01x |
+| `mpirun -n 2 pytest --with-mpi tests` (whole suite) | 264 s | 168 s | 1.57x |
+| `pytest tests/test_checkpointed_time_integration.py` | 234 s | 147 s | 1.59x |
+
+Read-off: the per-stage bookkeeping fixes (no deepcopy, honoring the
+non-adaptive flag, cached transfer views, in-place result buffers) roughly halve
+the cost of explicit/low-work-per-stage problems (~2x) and cut the full test
+suite wall time by ~1.6x; the forward-mode derivative storage reuse doubles
+multi-seed `compute_totals`; the adaptive/MPI gains (skipped allreduce, micro
+allocations) are smaller here because this problem's inner Newton solves
+dominate the step cost, and the allreduce skip is free of measurable effect in
+serial where the fake communicator never synced.
