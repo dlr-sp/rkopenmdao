@@ -289,3 +289,47 @@ def test_parallel_norm(
         num_vals -= 2
     expected_norm = num_vals ** (1 / order) * solution_base
     assert norm == pytest.approx(expected_norm)
+
+
+def test_norm_skips_allreduce_without_distributed_quantities(
+    identity_openmdao_ode, monkeypatch
+):
+    """For an ODE without distributed time integrated quantities, the norm must be
+    computed purely locally, without ever invoking the MPI allreduce."""
+    ode = identity_openmdao_ode
+    assert not ode._norm_involves_distributed_quantities
+
+    def fail_on_allreduce(*args, **kwargs):
+        raise AssertionError(
+            "the norm of a purely non-distributed state must not be allreduced"
+        )
+
+    monkeypatch.setattr(ode, "_allreduce_own_intermediate", fail_on_allreduce)
+    norm = ode.compute_state_norm(
+        DiscretizedODEResultState(np.zeros(1), np.ones(1), np.zeros(1))
+    )
+    assert norm == pytest.approx(1.0)
+
+
+@pytest.mark.mpi(min_size=2)
+def test_norm_uses_allreduce_with_distributed_quantities(
+    distributed_openmdao_ode, monkeypatch
+):
+    """For an ODE with distributed time integrated quantities, the norm must still
+    perform exactly one allreduce to combine the process contributions."""
+    ode = distributed_openmdao_ode
+    assert ode._norm_involves_distributed_quantities
+
+    calls = []
+    original_allreduce = ode._allreduce_own_intermediate
+
+    def counting_allreduce(intermediate_value, order):
+        calls.append(intermediate_value)
+        return original_allreduce(intermediate_value, order)
+
+    monkeypatch.setattr(ode, "_allreduce_own_intermediate", counting_allreduce)
+    norm = ode.compute_state_norm(
+        DiscretizedODEResultState(np.zeros(1), np.ones(3), np.zeros(1))
+    )
+    assert len(calls) == 1
+    assert norm > 0.0

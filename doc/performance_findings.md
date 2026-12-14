@@ -72,6 +72,21 @@ of that redundancy would shrink the points substantially for typical setups,
 but requires care about what exactly must be restored by
 `_set_linearization_point` for differentiated runs.
 
+### Per-step `comm.allreduce` in `OpenMDAOODE.compute_state_norm` (implemented in a follow-up commit)
+
+`_allreduce_own_intermediate` was always invoked, even when no time-integrated
+quantity is distributed, making every adaptive norm evaluation a collective sync
+point in MPI runs. `OpenMDAOODE` now caches a
+`_norm_involves_distributed_quantities` flag at construction (derived from the
+already-allreduced distributivity metadata, so it is rank-consistent) and skips
+the allreduce when it is false: with no distributed quantity every process holds
+the replicated data and computes the identical value, so the reduction would
+return the local value anyway. The flag deliberately ignores `norm_exclusions` so
+later edits to them cannot leave it stale (at worst a redundant allreduce stays
+enabled). Measured on Kaps with adaptive Heun-Euler under 2 ranks: 1402 norm
+evaluations now do zero allreduces, and the run time loses the ~5% collective
+overhead it carried relative to the single-process run.
+
 ## Remaining optimization opportunities
 
 ### 1. Per-stage data transfer via `model.get_source` and `Vector.__getitem__`
@@ -89,14 +104,7 @@ a view) or flat-array slices, then perform slice copies in the hot path.
 Care needed for distributed variables (the view is the local part, which is
 exactly what is written today).
 
-### 2. Per-step `comm.allreduce` in `OpenMDAOODE.compute_state_norm`
-
-`_allreduce_own_intermediate` is always invoked, even when no time-integrated
-quantity is distributed, making every adaptive step a collective sync point in
-MPI runs. Precompute a "has any distributed quantity" flag and skip the
-allreduce when false.
-
-### 3. Misc small per-step allocations
+### 2. Misc small per-step allocations
 
 - `np.roll` in `_roll_step_and_error_history` allocates two temporary arrays per
   accepted step (size 2 each) — replaceable by manual shifts.
@@ -137,6 +145,7 @@ allreduce when false.
 | explicit Euler, 20000 scalar steps | 171 us/step | 97 us/step |
 | explicit Euler, 2000 steps, state 10000 (480 kB lin. points) | 564 us/step | 475 us/step |
 | Kaps SDIRK2, 2000 steps, fwd x2 seeds (AllCheckpoint) | 23.6 s | 11.7 s |
+| Kaps adaptive Heun-Euler, 2 ranks (norm allreduces) | 3.14 s (1402) | 3.03 s (0) |
 | pytest tests/test_checkpointed_time_integration.py | 233 s | 164-177 s |
 
 All values reproduce the original final states bit-for-bit (fixed-step paths are

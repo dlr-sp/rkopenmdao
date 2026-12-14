@@ -21,6 +21,7 @@
 - `DiscretizedODE.compute_update` gained an optional keyword argument `linearization_point_buffer`; implementations that support it write the linearization point into it in place, letting the caller skip a copy. Custom implementations may ignore it (a correct linearization point still has to be returned).
 - Performance: avoid a full state `deepcopy` on every (attempted) time step; reuse scratch/cloned states instead.
 - `AllCheckpointTimeIntegration.integrate_derivative` now reuses the stored primal states (like the adjoint pass does) instead of recomputing the primal on every forward-mode derivative seed. The other checkpointing strategies keep recomputing the primal, since not storing the full history is their point.
+- Performance: `OpenMDAOODE.compute_state_norm` skips the MPI allreduce when no time-integrated quantity is distributed, avoiding a collective sync point on every norm evaluation in MPI runs.
 
 ## Version 0.2
 

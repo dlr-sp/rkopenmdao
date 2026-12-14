@@ -67,6 +67,7 @@ class OpenMDAOODE(DiscretizedODE):
     _om_run_solve_linear: Callable[[str], None]
     _norm_exclusions: list
     _norm_order: Union[float, str]
+    _norm_involves_distributed_quantities: bool
     _primal_only: bool
 
     def __init__(
@@ -127,6 +128,14 @@ class OpenMDAOODE(DiscretizedODE):
             )
         add_distributivity_information(
             self._time_stage_problem, self.time_integration_metadata
+        )
+        # Deliberately ignores norm_exclusions so that later changes to them cannot
+        # leave this cache stale; at worst a redundant allreduce stays enabled.
+        self._norm_involves_distributed_quantities = any(
+            quantity.array_metadata.distributed
+            for quantity in (
+                self.time_integration_metadata.time_integration_quantity_list
+            )
         )
         if (
             len(
@@ -623,6 +632,8 @@ class OpenMDAOODE(DiscretizedODE):
         the partial norms of the time integrated quantities, where the contribution
         of distributed quantities is combined across MPI processes. Excluded
         quantities are skipped and the norm is taken in the configured order.
+        The MPI allreduce is skipped entirely when no time integrated quantity is
+        distributed, as every process then computes the identical value locally.
 
         Parameters
         ----------
@@ -652,9 +663,12 @@ class OpenMDAOODE(DiscretizedODE):
                         norm_intermediate,
                         self._norm_order,
                     )
-        global_intermediate = self._allreduce_own_intermediate(
-            distributed_intermediate, self._norm_order
-        )
+        if self._norm_involves_distributed_quantities:
+            global_intermediate = self._allreduce_own_intermediate(
+                distributed_intermediate, self._norm_order
+            )
+        else:
+            global_intermediate = distributed_intermediate
         global_intermediate = self._add_to_intermediate(
             global_intermediate, non_distributed_intermediate, self._norm_order
         )
