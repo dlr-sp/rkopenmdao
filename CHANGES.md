@@ -22,6 +22,7 @@
 - Performance: avoid a full state `deepcopy` on every (attempted) time step; reuse scratch/cloned states instead.
 - `AllCheckpointTimeIntegration.integrate_derivative` now reuses the stored primal states (like the adjoint pass does) instead of recomputing the primal on every forward-mode derivative seed. The other checkpointing strategies keep recomputing the primal, since not storing the full history is their point.
 - Performance: `OpenMDAOODE.compute_state_norm` skips the MPI allreduce when no time-integrated quantity is distributed, avoiding a collective sync point on every norm evaluation in MPI runs.
+- Performance: `OpenMDAOODE` resolves the OpenMDAO source names of all transferred variables once at construction and performs the per-stage data transfer through cached numpy views into the problem vectors instead of repeated `get_source` + name-keyed vector accesses.
 
 ## Version 0.2
 

@@ -87,24 +87,28 @@ enabled). Measured on Kaps with adaptive Heun-Euler under 2 ranks: 1402 norm
 evaluations now do zero allreduces, and the run time loses the ~5% collective
 overhead it carried relative to the single-process run.
 
-## Remaining optimization opportunities
-
-### 1. Per-stage data transfer via `model.get_source` and `Vector.__getitem__`
+### Per-stage data transfer via `model.get_source` and `Vector.__getitem__` (implemented in a follow-up commit)
 
 `OpenMDAOODE._input_state_to_om_vector`, `_om_vector_to_output_state`,
-`_om_vector_to_input_state` and `_output_state_to_om_vector` resolve
-`self._time_stage_problem.model.get_source(...)` and use string-keyed
-`Vector.__getitem__/__setitem__` on **every stage of every step**. In cProfile
-this is ~6% of wall time for a single-quantity problem (name lookups plus
-OpenMDAO `set_var`/`prom_or_rel2abs` machinery).
+`_om_vector_to_input_state` and `_output_state_to_om_vector` resolved
+`model.get_source(...)` and used string-keyed `Vector.__getitem__/__setitem__`
+on every stage of every step (name lookups plus OpenMDAO
+`set_var`/`prom_or_rel2abs` machinery). `OpenMDAOODE` now resolves all source
+names once at construction (prepared transfer tuples) and accesses the vectors
+through numpy views cached per vector object (a `Vector.__getitem__` result is
+a write-through view of the variable's storage; for distributed variables it is
+the local part, which is exactly what was written via `set_var` before). The
+view cache is keyed by vector identity and rebuilt whenever a different vector
+object shows up, so a reallocation of the wrapped problem's vectors cannot leave
+stale views behind. Writes skip the `factor` multiplication for the primal's
+`factor == 1.0` case. Measured: the isolated write+read transfer pair for a
+single-quantity problem drops from 10.5 to 3.3 us (min of 5, 200k iterations);
+end-to-end this corresponds to roughly 7 us/step (~7%) on the scalar fixed-step
+benchmark and a few percent on Kaps.
 
-Fix: after `final_setup()`, resolve each quantity's source once and cache the
-underlying numpy views (e.g. `outputs[src]` returned by `Vector.__getitem__` is
-a view) or flat-array slices, then perform slice copies in the hot path.
-Care needed for distributed variables (the view is the local part, which is
-exactly what is written today).
+## Remaining optimization opportunities
 
-### 2. Misc small per-step allocations
+### 1. Misc small per-step allocations
 
 - `np.roll` in `_roll_step_and_error_history` allocates two temporary arrays per
   accepted step (size 2 each) — replaceable by manual shifts.
@@ -146,6 +150,7 @@ exactly what is written today).
 | explicit Euler, 2000 steps, state 10000 (480 kB lin. points) | 564 us/step | 475 us/step |
 | Kaps SDIRK2, 2000 steps, fwd x2 seeds (AllCheckpoint) | 23.6 s | 11.7 s |
 | Kaps adaptive Heun-Euler, 2 ranks (norm allreduces) | 3.14 s (1402) | 3.03 s (0) |
+| transfer pair, 1 qty (get_source/name access -> cached views) | 10.5 us | 3.3 us |
 | pytest tests/test_checkpointed_time_integration.py | 233 s | 164-177 s |
 
 All values reproduce the original final states bit-for-bit (fixed-step paths are

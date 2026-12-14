@@ -297,6 +297,7 @@ def test_norm_skips_allreduce_without_distributed_quantities(
     """For an ODE without distributed time integrated quantities, the norm must be
     computed purely locally, without ever invoking the MPI allreduce."""
     ode = identity_openmdao_ode
+    # pylint: disable=protected-access
     assert not ode._norm_involves_distributed_quantities
 
     def fail_on_allreduce(*args, **kwargs):
@@ -318,6 +319,7 @@ def test_norm_uses_allreduce_with_distributed_quantities(
     """For an ODE with distributed time integrated quantities, the norm must still
     perform exactly one allreduce to combine the process contributions."""
     ode = distributed_openmdao_ode
+    # pylint: disable=protected-access
     assert ode._norm_involves_distributed_quantities
 
     calls = []
@@ -333,3 +335,71 @@ def test_norm_uses_allreduce_with_distributed_quantities(
     )
     assert len(calls) == 1
     assert norm > 0.0
+
+
+def test_transfer_views_alias_vector_data(identity_openmdao_ode):
+    """The cached transfer views must write through to the underlying vector and
+    must be rebuilt with fresh aliasing views when the cache is invalidated."""
+    ode = identity_openmdao_ode
+    # pylint: disable=protected-access
+    _, outputs, _ = ode._time_stage_problem.model.get_nonlinear_vectors()
+    views = ode._transfer_views(outputs)
+    assert views is ode._transfer_views(outputs)  # cached per vector object
+    assert all(isinstance(view, np.ndarray) for view in views.values())
+    assert len(views) == len(ode._transfer_plan.var_names) > 0
+    for view in views.values():
+        view[:] = 3.25
+    for name in views:
+        assert np.all(np.asarray(outputs[name]) == 3.25)
+    assert ode._transfer_plan.view_cache[id(outputs)][0] is outputs
+
+    ode._transfer_plan.view_cache.clear()
+    rebuilt = ode._transfer_views(outputs)
+    assert rebuilt is not views
+    for name in views:
+        assert np.all(rebuilt[name] == 3.25)  # rebuilt views alias the same data
+
+
+def test_compute_derivatives_independent_of_view_cache(
+    identity_openmdao_ode,
+):
+    """Clearing the transfer view cache mid-integration must not change any
+    result, since the rebuilt views alias the same vector data."""
+    ode = identity_openmdao_ode
+    # pylint: disable=protected-access
+    ode_result = ode.compute_update(
+        DiscretizedODEInputState(np.ones(1), np.ones(1), np.ones(1), 0.0),
+        DELTA_T,
+        0.0,
+    )
+    perturbation = DiscretizedODEInputState(
+        np.full(1, 0.5), np.zeros(1), np.zeros(1), 0.0, ode_result.linearization_point
+    )
+    update_pert = ode.compute_update_derivative(perturbation, DELTA_T, 0.0).stage_update
+    adjoint_pert = ode.compute_update_adjoint_derivative(
+        DiscretizedODEResultState(
+            np.full(1, 2.0), np.zeros(1), np.zeros(1), ode_result.linearization_point
+        ),
+        DELTA_T,
+        0.0,
+    )
+
+    ode._transfer_plan.view_cache.clear()
+
+    update_pert_cached = ode.compute_update_derivative(
+        perturbation, DELTA_T, 0.0
+    ).stage_update
+    adjoint_pert_cached = ode.compute_update_adjoint_derivative(
+        DiscretizedODEResultState(
+            np.full(1, 2.0), np.zeros(1), np.zeros(1), ode_result.linearization_point
+        ),
+        DELTA_T,
+        0.0,
+    )
+    np.testing.assert_allclose(update_pert_cached, update_pert, rtol=1e-14)
+    np.testing.assert_allclose(
+        adjoint_pert_cached.step_input, adjoint_pert.step_input, rtol=1e-14
+    )
+    np.testing.assert_allclose(
+        adjoint_pert_cached.stage_input, adjoint_pert.stage_input, rtol=1e-14
+    )

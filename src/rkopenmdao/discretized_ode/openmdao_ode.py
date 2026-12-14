@@ -4,6 +4,7 @@
 
 import functools
 import inspect
+from dataclasses import dataclass, field
 from typing import Union, Callable, Optional
 
 from mpi4py import MPI
@@ -26,6 +27,38 @@ from rkopenmdao.states import (
     DiscretizedODEInputState,
     DiscretizedODEResultState,
 )
+
+
+@dataclass
+class _TransferPlan:
+    """
+    Pre-resolved description of the data transfer between discretized ODE states and
+    the vectors of the wrapped OpenMDAO problem.
+
+    Attributes
+    ----------
+    time_source: str | None
+        Absolute name of the source of the time variable, if the problem has one.
+    input_transfers: list
+        Tuples (start, end, shape, step source, accumulated stage source) for every
+        local time integrated quantity.
+    independent_input_transfers: list
+        Tuples (start, end, shape, source) for every local time independent input.
+    stage_output_transfers: list
+        Tuples (start, end, shape, variable) for every local time integrated quantity.
+    var_names: frozenset
+        Union of all absolute variable names that are transferred.
+    view_cache: dict
+        Cache mapping id(vector) to (vector, views) tuples; views are numpy arrays
+        into the vector data or None for variables not backed by arrays.
+    """
+
+    time_source: str | None
+    input_transfers: list
+    independent_input_transfers: list
+    stage_output_transfers: list
+    var_names: frozenset
+    view_cache: dict = field(default_factory=dict)
 
 
 class OpenMDAOODE(DiscretizedODE):
@@ -68,6 +101,7 @@ class OpenMDAOODE(DiscretizedODE):
     _norm_exclusions: list
     _norm_order: Union[float, str]
     _norm_involves_distributed_quantities: bool
+    _transfer_plan: _TransferPlan
     _primal_only: bool
 
     def __init__(
@@ -157,6 +191,168 @@ class OpenMDAOODE(DiscretizedODE):
         else:
             self._norm_exclusions = norm_exclusions
         self._norm_order = norm_order
+        self._transfer_plan = self._build_transfer_plan()
+
+    def _build_transfer_plan(self) -> _TransferPlan:
+        """
+        Resolve the OpenMDAO source names of all variables that are transferred to
+        or from the vectors of the wrapped problem once, so that the per-stage
+        data transfer does not have to repeat the name lookups.
+
+        Returns
+        -------
+        plan: _TransferPlan
+            The pre-resolved transfer description.
+        """
+        model = self._time_stage_problem.model
+        metadata = self.time_integration_metadata
+        time_source = (
+            model.get_source(metadata.time_variable) if metadata.time_variable else None
+        )
+        input_transfers: list = []
+        stage_output_transfers: list = []
+        for quantity in metadata.time_integration_quantity_list:
+            array_metadata = quantity.array_metadata
+            if not array_metadata.local:
+                continue
+            translation = quantity.translation_metadata
+            if translation.step_input_var is not None:
+                input_transfers.append(
+                    (
+                        array_metadata.start_index,
+                        array_metadata.end_index,
+                        array_metadata.shape,
+                        model.get_source(translation.step_input_var),
+                        model.get_source(translation.accumulated_stage_var),
+                    )
+                )
+            if translation.stage_output_var is not None:
+                stage_output_transfers.append(
+                    (
+                        array_metadata.start_index,
+                        array_metadata.end_index,
+                        array_metadata.shape,
+                        translation.stage_output_var,
+                    )
+                )
+        independent_input_transfers: list = []
+        for quantity in metadata.time_independent_input_quantity_list:
+            array_metadata = quantity.array_metadata
+            if not array_metadata.local:
+                continue
+            independent_input_transfers.append(
+                (
+                    array_metadata.start_index,
+                    array_metadata.end_index,
+                    array_metadata.shape,
+                    model.get_source(
+                        quantity.translation_metadata.time_independent_input_var
+                    ),
+                )
+            )
+        var_names = set()
+        if time_source is not None:
+            var_names.add(time_source)
+        for _, _, _, step_source, accumulated_source in input_transfers:
+            var_names.add(step_source)
+            var_names.add(accumulated_source)
+        for _, _, _, independent_source in independent_input_transfers:
+            var_names.add(independent_source)
+        for _, _, _, stage_output_var in stage_output_transfers:
+            var_names.add(stage_output_var)
+        return _TransferPlan(
+            time_source=time_source,
+            input_transfers=input_transfers,
+            independent_input_transfers=independent_input_transfers,
+            stage_output_transfers=stage_output_transfers,
+            var_names=frozenset(var_names),
+        )
+
+    def _transfer_views(self, om_vector: Vector) -> dict:
+        """
+        Return cached numpy views into the given OpenMDAO vector for all transferred
+        variables. The cache entry is rebuilt whenever a different vector object is
+        passed, which happens if the wrapped problem reallocates its vectors. A view
+        is None for variables that are not backed by an array, in which case the
+        name based vector access is used as a fallback.
+
+        Parameters
+        ----------
+        om_vector: Vector
+            OpenMDAO vector to obtain the views from.
+
+        Returns
+        -------
+        views: dict
+            Mapping of absolute variable names to numpy views (or None).
+        """
+        view_cache = self._transfer_plan.view_cache
+        cache_entry = view_cache.get(id(om_vector))
+        if cache_entry is None or cache_entry[0] is not om_vector:
+            views = {}
+            for name in self._transfer_plan.var_names:
+                view = om_vector[name]
+                views[name] = view if isinstance(view, np.ndarray) else None
+            cache_entry = (om_vector, views)
+            view_cache[id(om_vector)] = cache_entry
+        return cache_entry[1]
+
+    @staticmethod
+    def _write_to_om_variable(
+        views: dict,
+        name: str,
+        om_vector: Vector,
+        value,
+    ) -> None:
+        """
+        Write a value to one transferred variable of an OpenMDAO vector, preferring
+        the cached numpy view over the name based vector access.
+
+        Parameters
+        ----------
+        views: dict
+            Cached views from _transfer_views.
+        name: str
+            Absolute name of the variable to write.
+        om_vector: Vector
+            OpenMDAO vector to fall back to if no cached view exists.
+        value:
+            Value to write.
+        """
+        view = views[name]
+        if view is None:
+            om_vector[name] = value
+        else:
+            view[...] = value
+
+    @staticmethod
+    def _read_from_om_variable(
+        views: dict,
+        name: str,
+        om_vector: Vector,
+    ):
+        """
+        Read one transferred variable of an OpenMDAO vector, preferring the cached
+        numpy view over the name based vector access.
+
+        Parameters
+        ----------
+        views: dict
+            Cached views from _transfer_views.
+        name: str
+            Absolute name of the variable to read.
+        om_vector: Vector
+            OpenMDAO vector to fall back to if no cached view exists.
+
+        Returns
+        -------
+        value:
+            Current value of the variable.
+        """
+        view = views[name]
+        if view is None:
+            return om_vector[name]
+        return view
 
     def compute_update(
         self,
@@ -446,7 +642,8 @@ class OpenMDAOODE(DiscretizedODE):
     ) -> None:
         """
         Transfers the time and the input quantities of a discretized ODE input state
-        into the source locations of the given OpenMDAO vector.
+        into the source locations of the given OpenMDAO vector. The variable sources
+        are resolved at construction and accessed through cached numpy views.
 
         Parameters
         ----------
@@ -463,46 +660,53 @@ class OpenMDAOODE(DiscretizedODE):
         factor: float
             Factor multiplying all transferred data.
         """
-        if self.time_integration_metadata.time_variable:
-            om_vector[
-                self._time_stage_problem.model.get_source(
-                    self.time_integration_metadata.time_variable
+        views = self._transfer_views(om_vector)
+        plan = self._transfer_plan
+        if plan.time_source is not None:
+            self._write_to_om_variable(
+                views, plan.time_source, om_vector, time[0] * factor
+            )
+        for start, end, shape, step_source, accumulated_source in plan.input_transfers:
+            if factor == 1.0:
+                self._write_to_om_variable(
+                    views,
+                    step_source,
+                    om_vector,
+                    step_input[start:end].reshape(shape),
                 )
-            ] = (
-                time[0] * factor
-            )  # pylint: disable=superfluous-parens
-            # black introduces them, and black > pylint
-        for quantity in self.time_integration_metadata.time_integration_quantity_list:
-            if quantity.array_metadata.local:
-                start = quantity.array_metadata.start_index
-                end = quantity.array_metadata.end_index
-                if quantity.translation_metadata.step_input_var is not None:
-                    om_vector[
-                        self._time_stage_problem.model.get_source(
-                            quantity.translation_metadata.step_input_var
-                        )
-                    ] = factor * step_input[start:end].reshape(
-                        quantity.array_metadata.shape
-                    )
-                    om_vector[
-                        self._time_stage_problem.model.get_source(
-                            quantity.translation_metadata.accumulated_stage_var
-                        )
-                    ] = factor * stage_input[start:end].reshape(
-                        quantity.array_metadata.shape
-                    )
-        for (
-            quantity
-        ) in self.time_integration_metadata.time_independent_input_quantity_list:
-            if quantity.array_metadata.local:
-                start = quantity.array_metadata.start_index
-                end = quantity.array_metadata.end_index
-                om_vector[
-                    self._time_stage_problem.model.get_source(
-                        quantity.translation_metadata.time_independent_input_var
-                    )
-                ] = factor * independent_input[start:end].reshape(
-                    quantity.array_metadata.shape
+                self._write_to_om_variable(
+                    views,
+                    accumulated_source,
+                    om_vector,
+                    stage_input[start:end].reshape(shape),
+                )
+            else:
+                self._write_to_om_variable(
+                    views,
+                    step_source,
+                    om_vector,
+                    factor * step_input[start:end].reshape(shape),
+                )
+                self._write_to_om_variable(
+                    views,
+                    accumulated_source,
+                    om_vector,
+                    factor * stage_input[start:end].reshape(shape),
+                )
+        for start, end, shape, independent_source in plan.independent_input_transfers:
+            if factor == 1.0:
+                self._write_to_om_variable(
+                    views,
+                    independent_source,
+                    om_vector,
+                    independent_input[start:end].reshape(shape),
+                )
+            else:
+                self._write_to_om_variable(
+                    views,
+                    independent_source,
+                    om_vector,
+                    factor * independent_input[start:end].reshape(shape),
                 )
 
     def _output_state_to_om_vector(
@@ -515,7 +719,8 @@ class OpenMDAOODE(DiscretizedODE):
     ) -> None:
         """
         Transfers the stage update of a discretized ODE result state into the stage
-        output variables of the given OpenMDAO vector.
+        output variables of the given OpenMDAO vector. The variables are accessed
+        through cached numpy views.
 
         Parameters
         ----------
@@ -530,12 +735,22 @@ class OpenMDAOODE(DiscretizedODE):
         factor: float
             Factor multiplying all transferred data.
         """
-        for quantity in self.time_integration_metadata.time_integration_quantity_list:
-            if quantity.array_metadata.local:
-                start = quantity.array_metadata.start_index
-                end = quantity.array_metadata.end_index
-                om_vector[quantity.translation_metadata.stage_output_var] = factor * (
-                    stage_update[start:end].reshape(quantity.array_metadata.shape)
+        views = self._transfer_views(om_vector)
+        plan = self._transfer_plan
+        for start, end, shape, stage_output_var in plan.stage_output_transfers:
+            if factor == 1.0:
+                self._write_to_om_variable(
+                    views,
+                    stage_output_var,
+                    om_vector,
+                    stage_update[start:end].reshape(shape),
+                )
+            else:
+                self._write_to_om_variable(
+                    views,
+                    stage_output_var,
+                    om_vector,
+                    factor * stage_update[start:end].reshape(shape),
                 )
 
     def _om_vector_to_input_state(
@@ -548,7 +763,8 @@ class OpenMDAOODE(DiscretizedODE):
     ) -> None:
         """
         Reads the time and the input quantities from the given OpenMDAO vector back
-        into the passed arrays of a discretized ODE input state.
+        into the passed arrays of a discretized ODE input state. The variables are
+        accessed through cached numpy views.
 
         Parameters
         ----------
@@ -563,38 +779,21 @@ class OpenMDAOODE(DiscretizedODE):
         independent_input: np.ndarray
             Array receiving the time independent input data.
         """
-        if self.time_integration_metadata.time_variable:
-            time[0] = om_vector[
-                self._time_stage_problem.model.get_source(
-                    self.time_integration_metadata.time_variable
-                )
-            ][0]
-        for quantity in self.time_integration_metadata.time_integration_quantity_list:
-            if quantity.array_metadata.local:
-                start = quantity.array_metadata.start_index
-                end = quantity.array_metadata.end_index
-                if quantity.translation_metadata.step_input_var is not None:
-                    step_input[start:end] = om_vector[
-                        self._time_stage_problem.model.get_source(
-                            quantity.translation_metadata.step_input_var
-                        )
-                    ].flatten()
-                    stage_input[start:end] = om_vector[
-                        self._time_stage_problem.model.get_source(
-                            quantity.translation_metadata.accumulated_stage_var
-                        )
-                    ].flatten()
-        for (
-            quantity
-        ) in self.time_integration_metadata.time_independent_input_quantity_list:
-            if quantity.array_metadata.local:
-                start = quantity.array_metadata.start_index
-                end = quantity.array_metadata.end_index
-                independent_input[start:end] = om_vector[
-                    self._time_stage_problem.model.get_source(
-                        quantity.translation_metadata.time_independent_input_var
-                    )
-                ].flatten()
+        views = self._transfer_views(om_vector)
+        plan = self._transfer_plan
+        if plan.time_source is not None:
+            time[0] = self._read_from_om_variable(views, plan.time_source, om_vector)[0]
+        for start, end, _, step_source, accumulated_source in plan.input_transfers:
+            step_input[start:end] = self._read_from_om_variable(
+                views, step_source, om_vector
+            ).flatten()
+            stage_input[start:end] = self._read_from_om_variable(
+                views, accumulated_source, om_vector
+            ).flatten()
+        for start, end, _, independent_source in plan.independent_input_transfers:
+            independent_input[start:end] = self._read_from_om_variable(
+                views, independent_source, om_vector
+            ).flatten()
 
     def _om_vector_to_output_state(
         self,
@@ -605,7 +804,8 @@ class OpenMDAOODE(DiscretizedODE):
     ) -> None:
         """
         Reads the stage update from the stage output variables of the given OpenMDAO
-        vector back into the passed arrays of a discretized ODE result state.
+        vector back into the passed arrays of a discretized ODE result state. The
+        variables are accessed through cached numpy views.
 
         Parameters
         ----------
@@ -618,13 +818,16 @@ class OpenMDAOODE(DiscretizedODE):
         independent_output: np.ndarray
             Array receiving the time independent output data (currently not used).
         """
-        for quantity in self.time_integration_metadata.time_integration_quantity_list:
-            if quantity.array_metadata.local:
-                start = quantity.array_metadata.start_index
-                end = quantity.array_metadata.end_index
-                stage_update[start:end] = om_vector[
-                    quantity.translation_metadata.stage_output_var
-                ].flatten()
+        views = self._transfer_views(om_vector)
+        for (
+            start,
+            end,
+            _,
+            stage_output_var,
+        ) in self._transfer_plan.stage_output_transfers:
+            stage_update[start:end] = self._read_from_om_variable(
+                views, stage_output_var, om_vector
+            ).flatten()
 
     def compute_state_norm(self, state: DiscretizedODEResultState) -> float:
         """
