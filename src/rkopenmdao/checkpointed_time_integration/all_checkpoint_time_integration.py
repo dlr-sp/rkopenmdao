@@ -69,6 +69,59 @@ class AllCheckpointTimeIntegration(CheckpointedTimeIntegration):
             self._storage.append(stored_state)
         return [initial_state]
 
+    def integrate_derivative(
+        self,
+        initial_state: TimeIntegrationState,
+        initial_state_perturbation: TimeIntegrationState,
+    ) -> tuple[list[TimeIntegrationState], list[TimeIntegrationState]]:
+        """
+        Performs forward-mode differentiated integration using stored states.
+
+        If a forward integration has populated the storage, the linearization
+        points are taken directly from the stored states and the primal is not
+        recomputed, making each forward derivative pass cost only the
+        linearized step propagation. Otherwise this falls back to the base
+        behavior, which recomputes the primal alongside the perturbation.
+
+        Parameters
+        ----------
+        initial_state : TimeIntegrationState
+            The initial primal state (linearization point at t=0). Modified
+            in-place to hold the final state, matching the base behavior.
+            If the storage is non-empty but was populated from different
+            initial values, those stored values are used (same contract as
+            the adjoint derivative).
+
+        initial_state_perturbation : TimeIntegrationState
+            The initial perturbation to propagate. Modified in-place to hold
+            the final perturbation.
+
+        Returns
+        -------
+        tuple[list[TimeIntegrationState], list[TimeIntegrationState]]
+            Tuple of:
+            - List with final primal state
+            - List containing the final perturbation state
+
+        Notes
+        -----
+        The storage is iterated without being consumed, so multiple
+        perturbation seeds can be propagated after a single forward
+        integration.
+        """
+        if not self._storage:
+            return super().integrate_derivative(
+                initial_state, initial_state_perturbation
+            )
+        iteration = 0
+        for stored_state in self._storage:
+            iteration += 1
+            self._apply_step_derivative(
+                iteration, stored_state, initial_state_perturbation
+            )
+        initial_state.set(self._storage[-1])
+        return [initial_state], [initial_state_perturbation]
+
     def integrate_adjoint_derivative(
         self,
         initial_state: TimeIntegrationState,

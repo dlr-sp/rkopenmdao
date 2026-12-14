@@ -279,6 +279,41 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
         time_integration_state_perturbations : TimeIntegrationState
             The perturbation state. Modified in-place with derivative values.
         """
+        if self.time_integration_config.use_adaptive_time_stepping:
+            self._iterate_on_step(time_integration_state)
+        else:
+            self._compute_single_step(time_integration_state)
+        self._apply_step_derivative(
+            iteration, time_integration_state, time_integration_state_perturbations
+        )
+
+    def _apply_step_derivative(
+        self,
+        iteration: int,
+        time_integration_state: TimeIntegrationState,
+        time_integration_state_perturbations: TimeIntegrationState,
+    ) -> None:
+        """
+        Propagates the perturbation state through one differentiated time step,
+        using the given primal state as linearization point, with callback support.
+
+        Does not touch the primal state, which makes this reusable for
+        implementations that obtain the linearization points from storage instead
+        of recomputing the primal step.
+
+        Parameters
+        ----------
+        iteration : int
+            The current iteration (time step) number.
+
+        time_integration_state : TimeIntegrationState
+            The primal state at the time level after the step to propagate
+            through (linearization point, including step size history). Not
+            modified.
+
+        time_integration_state_perturbations : TimeIntegrationState
+            The perturbation state. Modified in-place with derivative values.
+        """
         for callback in self.integrate_derivative_callbacks:
             callback.before_iteration(
                 iteration,
@@ -286,10 +321,6 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
                 self.ode,
                 self.time_discretization_scheme,
             )
-        if self.time_integration_config.use_adaptive_time_stepping:
-            self._iterate_on_step(time_integration_state)
-        else:
-            self._compute_single_step(time_integration_state)
         time_integration_state_perturbations.discretization_state.set(
             self.time_discretization_scheme.compute_step_derivative(
                 self.ode,

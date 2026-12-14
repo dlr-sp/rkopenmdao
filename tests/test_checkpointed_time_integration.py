@@ -25,13 +25,24 @@ The tests cover three checkpointing strategies:
 # pylint: disable=arguments-differ
 from dataclasses import dataclass
 
+import numpy as np
 import pytest
 
 from rkopenmdao.callback import TimeStepsLog
+from rkopenmdao.butcher_tableaux import (
+    create_second_order_two_stage_sdirk,
+    embedded_heun_euler,
+)
+from rkopenmdao.error_controllers import integral, pseudo
 from rkopenmdao.integration_config import IntegrationConfig
+from rkopenmdao.states import FinalizationValues, StartingValues
 from rkopenmdao.termination_criterion import (
     PredefinedNumberOfSteps,
     PredefinedFinalTime,
+)
+from rkopenmdao.time_discretization.stage_ordered_runge_kutta_discretization import (
+    StageOrderedRungeKuttaDiscretization,
+    StageOrderedEmbeddedRungeKuttaDiscretization,
 )
 from rkopenmdao.checkpointed_time_integration.no_checkpoint_time_integration import (
     NoCheckpointTimeIntegration,
@@ -43,7 +54,6 @@ from rkopenmdao.checkpointed_time_integration.pyrevolve_time_integration import 
     PyrevolveTimeIntegration,
 )
 
-from rkopenmdao.error_controllers import pseudo
 from rkopenmdao.error_measurer import SimpleErrorMeasurer
 
 from .conftest import (
@@ -51,6 +61,7 @@ from .conftest import (
     ErrorControllerMeasurerPair,
     ODEWithReferenceStatesAndSolutions,
 )
+from .odes import TwoDimODE
 from .utils.mock_classes import MockODE, MockDiscretization
 from .utils.time_integration_test_utils import (
     AbstractTestHomogeneousTimeIntegrationSystem,
@@ -1116,3 +1127,214 @@ class TestAdaptiveAllCheckpointTimeIntegrationSystem(
             integrate_derivative_callbacks=[],
             integrate_adjoint_derivative_callbacks=[],
         )
+
+
+def _fwd_derivative_storage_schemes():
+    """Pytest parameters with (scheme, config, error controller) factories for a
+    fixed-step and an adaptive case of the forward-derivative storage tests."""
+    return [
+        pytest.param(
+            (
+                lambda: StageOrderedRungeKuttaDiscretization(
+                    create_second_order_two_stage_sdirk()
+                ),
+                lambda: IntegrationConfig(False, PredefinedNumberOfSteps(10), 0.1),
+                lambda: pseudo(2),
+            ),
+            id="fixed-sdirk2",
+        ),
+        pytest.param(
+            (
+                lambda: StageOrderedEmbeddedRungeKuttaDiscretization(
+                    embedded_heun_euler
+                ),
+                lambda: IntegrationConfig(True, PredefinedFinalTime(1.0), 0.1),
+                lambda: integral(embedded_heun_euler.min_p_order()),
+            ),
+            id="adaptive-heun-euler",
+        ),
+    ]
+
+
+class TestAllCheckpointForwardDerivativeStorage:
+    """Verifies that the forward-mode derivative integration of
+    AllCheckpointTimeIntegration reuses stored primal states instead of
+    recomputing the primal, without consuming the storage."""
+
+    starting_values = StartingValues(0.0, np.array([1.0, 2.0]), np.zeros(0))
+    seed_one = StartingValues(0.0, np.array([1.0, 0.0]), np.zeros(0))
+    seed_two = StartingValues(0.0, np.array([0.0, 1.0]), np.zeros(0))
+
+    @staticmethod
+    def _integrator(scheme_config_controller):
+        """Build an AllCheckpointTimeIntegration from a parameter tuple."""
+        scheme_factory, config_factory, controller_factory = scheme_config_controller
+        return AllCheckpointTimeIntegration(
+            ode=TwoDimODE(),
+            time_discretization_scheme=scheme_factory(),
+            time_integration_config=config_factory(),
+            error_controller=controller_factory(),
+            error_measurer=SimpleErrorMeasurer(),
+        )
+
+    def _propagate(self, integrator, seed, populate_storage):
+        """Propagate one forward-mode seed. Returns the finalization values of
+        the perturbation and of the returned final primal state."""
+        if populate_storage:
+            integrator.integrate(integrator.starting_scheme(self.starting_values))
+        state = integrator.starting_scheme(self.starting_values)
+        perturbation = integrator.starting_scheme_derivative(self.starting_values, seed)
+        primal_out, perturbation_out = integrator.integrate_derivative(
+            state, perturbation
+        )
+        perturbation_finalization = integrator.finalization_scheme_derivative(
+            primal_out[-1], perturbation_out[-1]
+        )
+        primal_finalization = integrator.finalization_scheme(primal_out[-1])
+        return perturbation_finalization, primal_finalization
+
+    @pytest.mark.parametrize(
+        "scheme_config_controller", _fwd_derivative_storage_schemes()
+    )
+    def test_fwd_derivative_matches_recomputed_primal_path(
+        self, scheme_config_controller
+    ):
+        """The storage-based forward derivative pass must reproduce the results of
+        the base implementation, which recomputes the primal alongside."""
+        fast, _ = self._propagate(
+            self._integrator(scheme_config_controller),
+            self.seed_one,
+            populate_storage=True,
+        )
+        reference, _ = self._propagate(
+            self._integrator(scheme_config_controller),
+            self.seed_one,
+            populate_storage=False,
+        )
+        np.testing.assert_allclose(
+            fast.final_values, reference.final_values, rtol=1e-13, atol=1e-14
+        )
+
+    @pytest.mark.parametrize(
+        "scheme_config_controller", _fwd_derivative_storage_schemes()
+    )
+    def test_fwd_derivative_does_not_compute_primal_steps(
+        self, scheme_config_controller, monkeypatch
+    ):
+        """With populated storage, forward differentiation must not execute any
+        primal step (neither via the integrator nor via the scheme)."""
+        integrator = self._integrator(scheme_config_controller)
+        integrator.integrate(integrator.starting_scheme(self.starting_values))
+
+        def fail_on_primal(*args, **kwargs):
+            raise AssertionError(
+                "the storage-based forward derivative path must not recompute "
+                "primal steps"
+            )
+
+        monkeypatch.setattr(integrator, "_iterate_on_step", fail_on_primal)
+        monkeypatch.setattr(integrator, "_compute_single_step", fail_on_primal)
+        monkeypatch.setattr(
+            integrator.time_discretization_scheme, "compute_step", fail_on_primal
+        )
+
+        state = integrator.starting_scheme(self.starting_values)
+        perturbation = integrator.starting_scheme_derivative(
+            self.starting_values, self.seed_one
+        )
+        integrator.integrate_derivative(state, perturbation)
+
+    @pytest.mark.parametrize(
+        "scheme_config_controller", _fwd_derivative_storage_schemes()
+    )
+    def test_fwd_derivative_multiple_seeds(self, scheme_config_controller):
+        """Multiple seeds must be propagable after a single primal run, i.e. the
+        forward pass does not consume the storage."""
+        integrator = self._integrator(scheme_config_controller)
+        integrator.integrate(integrator.starting_scheme(self.starting_values))
+        results = [
+            self._propagate(integrator, seed, populate_storage=False)[0]
+            for seed in (self.seed_one, self.seed_two)
+        ]
+        for seed, result in zip((self.seed_one, self.seed_two), results):
+            reference, _ = self._propagate(
+                self._integrator(scheme_config_controller),
+                seed,
+                populate_storage=False,
+            )
+            np.testing.assert_allclose(
+                result.final_values, reference.final_values, rtol=1e-13, atol=1e-14
+            )
+
+    @pytest.mark.parametrize(
+        "scheme_config_controller", _fwd_derivative_storage_schemes()
+    )
+    def test_fwd_derivative_keeps_initial_state_contract(
+        self, scheme_config_controller
+    ):
+        """After the storage-based forward derivative pass, the returned primal
+        state must be the final state, as with the base implementation."""
+        integrator = self._integrator(scheme_config_controller)
+        [primal_final] = integrator.integrate(
+            integrator.starting_scheme(self.starting_values)
+        )
+        expected = integrator.finalization_scheme(primal_final)
+
+        _, actual = self._propagate(integrator, self.seed_one, populate_storage=False)
+        assert actual.final_time == pytest.approx(expected.final_time)
+        np.testing.assert_allclose(
+            actual.final_values, expected.final_values, rtol=1e-14
+        )
+
+    def _run_adjoint(self, integrator, primal_final):
+        """Run an adjoint pass seeded with a fixed final-value perturbation and
+        return the resulting gradient with respect to the initial values."""
+        finalization = integrator.finalization_scheme(primal_final)
+        adjoint_perturbation = integrator.finalization_scheme_adjoint_derivative(
+            primal_final,
+            FinalizationValues(
+                finalization.final_time,
+                np.array([1.0, 0.5]),
+                finalization.final_independent_outputs,
+            ),
+        )
+        adjoint_out = integrator.integrate_adjoint_derivative(
+            integrator.starting_scheme(self.starting_values), [adjoint_perturbation]
+        )
+        return integrator.starting_scheme_adjoint_derivative(
+            self.starting_values, adjoint_out
+        ).initial_values
+
+    @pytest.mark.parametrize(
+        "scheme_config_controller", _fwd_derivative_storage_schemes()
+    )
+    def test_adjoint_after_fwd_derivative(self, scheme_config_controller, monkeypatch):
+        """The forward derivative pass must leave the storage intact for a
+        subsequent adjoint pass, without any primal recomputation."""
+        integrator = self._integrator(scheme_config_controller)
+        [primal_final] = integrator.integrate(
+            integrator.starting_scheme(self.starting_values)
+        )
+
+        state = integrator.starting_scheme(self.starting_values)
+        perturbation = integrator.starting_scheme_derivative(
+            self.starting_values, self.seed_one
+        )
+        integrator.integrate_derivative(state, perturbation)
+
+        def fail_on_reintegrate(*args, **kwargs):
+            raise AssertionError(
+                "the adjoint pass must find the storage intact after the "
+                "forward derivative pass"
+            )
+
+        monkeypatch.setattr(integrator, "integrate", fail_on_reintegrate)
+        gradient = self._run_adjoint(integrator, primal_final)
+
+        reference = self._integrator(scheme_config_controller)
+        [reference_final] = reference.integrate(
+            reference.starting_scheme(self.starting_values)
+        )
+        reference_gradient = self._run_adjoint(reference, reference_final)
+
+        np.testing.assert_allclose(gradient, reference_gradient, rtol=1e-13, atol=1e-14)

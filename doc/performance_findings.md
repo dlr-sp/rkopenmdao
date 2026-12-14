@@ -28,6 +28,30 @@ Line numbers refer to the code at the time of writing.
   new `compute_update(..., linearization_point_buffer=...)` argument
   (details below): ~16% on a large-I/O fixed-step run.
 
+### Forward-mode derivatives on AllCheckpointTimeIntegration (implemented in a follow-up commit)
+
+`CheckpointedTimeIntegration._run_step_derivative` called `_iterate_on_step`
+(a full primal step, including any error-control retries) before every
+`compute_step_derivative`, so each forward-mode `compute_jacvec_product` call
+(one per seed in `compute_totals`) cost roughly primal + jacvec.
+
+`AllCheckpointTimeIntegration` now overrides `integrate_derivative` to iterate
+its existing per-step storage (the same states the adjoint pass consumes) and
+only propagate the perturbation, skipping the primal recomputation entirely.
+The storage is iterated, not consumed, so multiple seeds can be propagated
+after a single primal run, and the adjoint can still run afterwards. With an
+empty storage (e.g. direct API use without a prior primal run) it falls back to
+the base implementation. The other integrators keep the recomputing base
+implementation on purpose: their selling point is not storing the full history.
+
+Measured (Kaps, 2000 steps, SDIRK2, 2 seeds): forward differentiation
+2.0x faster (2.16x -> 1.04x primal cost per seed). Results differ from the
+recomputing path only at the level of the inner solver tolerance
+(~1e-17 relative here): the recomputed primal may take a slightly different
+iterative-solve trajectory than the stored one; using the stored linearization
+points is the more consistent choice since it matches the reported primal
+solution exactly.
+
 ### Linearization-point export (implemented in a follow-up commit)
 
 Formerly, `OpenMDAOODE._get_linearization_point` built a fresh `np.zeros` buffer
@@ -65,29 +89,14 @@ a view) or flat-array slices, then perform slice copies in the hot path.
 Care needed for distributed variables (the view is the local part, which is
 exactly what is written today).
 
-### 2. Forward-mode derivatives re-run the full primal per seed
-
-`CheckpointedTimeIntegration._run_step_derivative` calls `_iterate_on_step`
-(a full primal step, including any error-control retries) before every
-`compute_step_derivative`. Consequently each forward-mode `compute_jacvec_product`
-call (i.e. each seed in `compute_totals`) costs roughly primal + jacvec.
-Measured: OpenMDAO selected fwd mode for a 2-of/2-wrt Kaps problem, taking
-24.5 s vs 5.7 s for the primal.
-
-Options: (a) cache per-step primal states during `OpenMDAOTimeIntegrationWrapper.compute`
-(the linearization points are already stored per step; memory cost O(n_steps *
-state + n_steps * stages * I/O), comparable to `AllCheckpointTimeIntegration`);
-(b) advise users toward rev mode / AllCheckpoint for many-parameter problems.
-Not fixed in this change because it changes the memory profile.
-
-### 3. Per-step `comm.allreduce` in `OpenMDAOODE.compute_state_norm`
+### 2. Per-step `comm.allreduce` in `OpenMDAOODE.compute_state_norm`
 
 `_allreduce_own_intermediate` is always invoked, even when no time-integrated
 quantity is distributed, making every adaptive step a collective sync point in
 MPI runs. Precompute a "has any distributed quantity" flag and skip the
 allreduce when false.
 
-### 4. Misc small per-step allocations
+### 3. Misc small per-step allocations
 
 - `np.roll` in `_roll_step_and_error_history` allocates two temporary arrays per
   accepted step (size 2 each) — replaceable by manual shifts.
@@ -127,6 +136,7 @@ allreduce when false.
 | explicit Euler, 5000 steps, state 1000 | 1.336 s | 0.867 s (`primal_only=True`: 0.774 s) |
 | explicit Euler, 20000 scalar steps | 171 us/step | 97 us/step |
 | explicit Euler, 2000 steps, state 10000 (480 kB lin. points) | 564 us/step | 475 us/step |
+| Kaps SDIRK2, 2000 steps, fwd x2 seeds (AllCheckpoint) | 23.6 s | 11.7 s |
 | pytest tests/test_checkpointed_time_integration.py | 233 s | 164-177 s |
 
 All values reproduce the original final states bit-for-bit (fixed-step paths are
