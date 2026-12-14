@@ -103,17 +103,17 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
         time_discretization_state.final_time[0] = (
             time_discretization_state.start_time[0] + step_size
         )
-        time_discretization_state.final_state[:] = self._accumulate_step(
+        self._accumulate_step(
             time_discretization_state.start_state,
             time_discretization_state.stage_updates,
             step_size,
+            out=time_discretization_state.final_state,
         )
-        time_discretization_state.final_independent_outputs[:] = (
-            self._compute_final_independent_outputs(
-                time_discretization_state.stage_times,
-                time_discretization_state.stage_independent_outputs,
-                time_discretization_state.final_time[0],
-            )
+        self._set_final_independent_outputs(
+            time_discretization_state.stage_times,
+            time_discretization_state.stage_independent_outputs,
+            time_discretization_state.final_time[0],
+            out=time_discretization_state.final_independent_outputs,
         )
         return time_discretization_state
 
@@ -164,28 +164,28 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
         time_discretization_state_perturbation.final_time[0] = (
             time_discretization_state_perturbation.start_time[0]
         )
-        time_discretization_state_perturbation.final_state[:] = self._accumulate_step(
+        self._accumulate_step(
             time_discretization_state_perturbation.start_state,
             time_discretization_state_perturbation.stage_updates,
             step_size,
+            out=time_discretization_state_perturbation.final_state,
         )
-        time_discretization_state_perturbation.final_independent_outputs[:] = (
-            self._compute_final_independent_output_derivative(
-                stage_times=time_discretization_state.stage_times,
-                stage_independent_outputs=(
-                    time_discretization_state.stage_independent_outputs,
-                )[0],
-                final_time=time_discretization_state.final_time[0],
-                stage_time_perturbations=(
-                    time_discretization_state_perturbation.stage_times
-                ),
-                stage_independent_output_perturbations=(
-                    time_discretization_state_perturbation.stage_independent_outputs
-                )[0],
-                final_time_perturbation=(
-                    time_discretization_state_perturbation.final_time[0]
-                ),
-            )
+        self._set_final_independent_output_derivative(
+            stage_times=time_discretization_state.stage_times,
+            stage_independent_outputs=(
+                time_discretization_state.stage_independent_outputs,
+            )[0],
+            final_time=time_discretization_state.final_time[0],
+            stage_time_perturbations=(
+                time_discretization_state_perturbation.stage_times
+            ),
+            stage_independent_output_perturbations=(
+                time_discretization_state_perturbation.stage_independent_outputs
+            )[0],
+            final_time_perturbation=(
+                time_discretization_state_perturbation.final_time[0]
+            ),
+            out=time_discretization_state_perturbation.final_independent_outputs,
         )
         return time_discretization_state_perturbation
 
@@ -306,7 +306,11 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
         )
 
     def _accumulate_step(
-        self, start_state: np.ndarray, stage_field: np.ndarray, step_size: float
+        self,
+        start_state: np.ndarray,
+        stage_field: np.ndarray,
+        step_size: float,
+        out: np.ndarray | None = None,
     ) -> np.ndarray:
         """
         Computes the state at the end of a time step by adding the stage updates
@@ -319,17 +323,23 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
         stage_field: np.ndarray
             Stage updates of all stages for the current time step.
         step_size: float
-            Step size of the current time step.
+            Size of the time step.
+        out: np.ndarray | None
+            Optional array the result is written to in place, avoiding a temporary.
 
         Returns
         -------
         final_state: np.ndarray
-            State at the end of the time step.
+            State at the end of the time step (the out array if given).
         """
-        return start_state + np.einsum(
-            "ij,i",
-            stage_field,
-            step_size * self.butcher_tableau.butcher_weight_vector,
+        return np.add(
+            start_state,
+            np.einsum(
+                "ij,i",
+                stage_field,
+                step_size * self.butcher_tableau.butcher_weight_vector,
+            ),
+            out=out,
         )
 
     def _compute_stage(
@@ -373,18 +383,29 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
             independent_input=time_discretization_state.independent_inputs,
             time=time_discretization_state.stage_times[stage],
         )
+        stage_update_row = time_discretization_state.stage_updates[stage]
+        stage_state_row = time_discretization_state.stage_states[stage]
+        stage_independent_output_row = (
+            time_discretization_state.stage_independent_outputs[stage]
+        )
         linearization_point_row = time_discretization_state.linearization_points[stage]
         ode_result = ode.compute_update(
             ode_input,
             step_size,
             self.butcher_tableau.butcher_matrix[stage, stage],
-            linearization_point_buffer=linearization_point_row,
+            result_buffer=DiscretizedODEResultState(
+                stage_update_row,
+                stage_state_row,
+                stage_independent_output_row,
+                linearization_point_row,
+            ),
         )
-        time_discretization_state.stage_updates[stage, :] = ode_result.stage_update
-        time_discretization_state.stage_states[stage, :] = ode_result.stage_state
-        time_discretization_state.stage_independent_outputs[stage, :] = (
-            ode_result.independent_output
-        )
+        if ode_result.stage_update is not stage_update_row:
+            stage_update_row[:] = ode_result.stage_update
+        if ode_result.stage_state is not stage_state_row:
+            stage_state_row[:] = ode_result.stage_state
+        if ode_result.independent_output is not stage_independent_output_row:
+            stage_independent_output_row[:] = ode_result.independent_output
         if ode_result.linearization_point is not linearization_point_row:
             linearization_point_row[:] = ode_result.linearization_point
         return time_discretization_state
@@ -435,20 +456,33 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
             time=time_discretization_state_perturbation.stage_times[stage],
             linearization_point=linearization_point,
         )
+        stage_update_row = time_discretization_state_perturbation.stage_updates[stage]
+        stage_state_row = time_discretization_state_perturbation.stage_states[stage]
+        stage_independent_output_row = (
+            time_discretization_state_perturbation.stage_independent_outputs[stage]
+        )
         ode_result_perturbations = ode.compute_update_derivative(
             ode_input_perturbations,
             step_size,
             self.butcher_tableau.butcher_matrix[stage, stage],
+            result_buffer=DiscretizedODEResultState(
+                stage_update_row,
+                stage_state_row,
+                stage_independent_output_row,
+                None,
+            ),
         )
-        time_discretization_state_perturbation.stage_updates[stage, :] = (
-            ode_result_perturbations.stage_update
-        )
-        time_discretization_state_perturbation.stage_states[stage, :] = (
-            ode_result_perturbations.stage_state
-        )
-        time_discretization_state_perturbation.stage_independent_outputs[stage, :] = (
+        if ode_result_perturbations.stage_update is not stage_update_row:
+            stage_update_row[:] = ode_result_perturbations.stage_update
+        if ode_result_perturbations.stage_state is not stage_state_row:
+            stage_state_row[:] = ode_result_perturbations.stage_state
+        if (
             ode_result_perturbations.independent_output
-        )
+            is not stage_independent_output_row
+        ):
+            stage_independent_output_row[:] = (
+                ode_result_perturbations.independent_output
+            )
         return time_discretization_state_perturbation
 
     def _compute_stage_adjoint_derivative(
@@ -530,14 +564,15 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
     # This will be done at a later date.
     # pylint: disable=unused-argument
     @staticmethod
-    def _compute_final_independent_outputs(
+    def _set_final_independent_outputs(
         stage_times: np.ndarray,
         stage_independent_outputs: np.ndarray,
         final_time: float,
-    ) -> np.ndarray:
+        out: np.ndarray,
+    ) -> None:
         """
-        Computes the independent outputs at the end of a time step from the stage
-        times and stage independent outputs. Currently returns zero values.
+        Sets the independent outputs at the end of a time step from the stage
+        times and stage independent outputs. Currently sets zero values.
 
         Parameters
         ----------
@@ -547,16 +582,14 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
             Independent outputs at the stages of the current time step.
         final_time: float
             Time at the end of the current time step.
-
-        Returns
-        -------
-        final_independent_outputs: np.ndarray
-            Independent outputs at the end of the time step.
+        out: np.ndarray
+            Array the independent outputs are written to.
         """
-        return np.zeros_like(stage_independent_outputs[0])
+        # pylint: disable=unused-argument
+        out[:] = 0.0
 
     @staticmethod
-    def _compute_final_independent_output_derivative(
+    def _set_final_independent_output_derivative(
         *,
         stage_times: np.ndarray,
         stage_independent_outputs: np.ndarray,
@@ -564,10 +597,11 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
         stage_time_perturbations: np.ndarray,
         stage_independent_output_perturbations: np.ndarray,
         final_time_perturbation: float,
-    ) -> np.ndarray:
+        out: np.ndarray,
+    ) -> None:
         """
-        Computes the perturbation of the independent outputs at the end of a time
-        step. Currently returns zero values.
+        Sets the perturbation of the independent outputs at the end of a time
+        step. Currently sets zero values.
 
         Parameters
         ----------
@@ -583,13 +617,11 @@ class StageOrderedRungeKuttaDiscretization(TimeDiscretizationSchemeInterface):
             Perturbations of the stage independent outputs.
         final_time_perturbation: float
             Perturbation of the final time.
-
-        Returns
-        -------
-        final_independent_output_perturbations: np.ndarray
-            Perturbation of the independent outputs at the end of the time step.
+        out: np.ndarray
+            Array the perturbation of the independent outputs is written to.
         """
-        return np.zeros_like(stage_independent_outputs[0])
+        # pylint: disable=unused-argument
+        out[:] = 0.0
 
     @staticmethod
     def _compute_final_independent_output_adjoint_derivative(

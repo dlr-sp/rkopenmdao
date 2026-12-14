@@ -29,7 +29,7 @@ class IdentityODE(DiscretizedODE):
         step_size: float,
         stage_factor: float,
         *,
-        linearization_point_buffer: np.ndarray | None = None,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         stage_update = (ode_input.step_input + step_size * ode_input.stage_input) / (
             1.0 - step_size * stage_factor
@@ -42,6 +42,8 @@ class IdentityODE(DiscretizedODE):
         ode_input_perturbation: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         return self.compute_update(
             ode_input_perturbation,
@@ -185,7 +187,7 @@ class TimeODE(DiscretizedODE):
         step_size: float,
         stage_factor: float,
         *,
-        linearization_point_buffer: np.ndarray | None = None,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         stage_update = np.array([ode_input.time])
         stage_state = ode_input.step_input + step_size * (
@@ -198,6 +200,8 @@ class TimeODE(DiscretizedODE):
         ode_input_perturbation: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         return self.compute_update(
             ode_input_perturbation,
@@ -350,7 +354,7 @@ class TimeScaledIdentityODE(DiscretizedODE):
         step_size: float,
         stage_factor: float,
         *,
-        linearization_point_buffer: np.ndarray | None = None,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         stage_state = (ode_input.step_input + step_size * ode_input.stage_input) / (
             1 - ode_input.time * step_size * stage_factor
@@ -370,6 +374,8 @@ class TimeScaledIdentityODE(DiscretizedODE):
         ode_input_perturbation: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         time = ode_input_perturbation.linearization_point[0]
         step_input = ode_input_perturbation.linearization_point[1]
@@ -567,7 +573,7 @@ class ParameterODE(DiscretizedODE):
         step_size: float,
         stage_factor: float,
         *,
-        linearization_point_buffer: np.ndarray | None = None,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         stage_update = ode_input.independent_input
         stage_output = ode_input.step_input + step_size * (
@@ -581,6 +587,8 @@ class ParameterODE(DiscretizedODE):
         ode_input_perturbation: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         stage_update_pert = ode_input_perturbation.independent_input
         stage_output_pert = ode_input_perturbation.step_input + step_size * (
@@ -734,7 +742,7 @@ class RootODE(DiscretizedODE):
         step_size: float,
         stage_factor: float,
         *,
-        linearization_point_buffer: np.ndarray | None = None,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         stage_update = 0.5 * step_size * stage_factor + np.sqrt(
             0.25 * step_size**2 * stage_factor**2
@@ -757,6 +765,8 @@ class RootODE(DiscretizedODE):
         ode_input_perturbation: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         step_input = ode_input_perturbation.linearization_point[0]
         stage_input = ode_input_perturbation.linearization_point[1]
@@ -958,7 +968,7 @@ class TwoDimODE(DiscretizedODE):
         step_size: float,
         stage_factor: float,
         *,
-        linearization_point_buffer: np.ndarray | None = None,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         inv_matrix = self.calculate_inv_matrix(step_size, stage_factor)
         stage_update = inv_matrix @ (
@@ -980,6 +990,8 @@ class TwoDimODE(DiscretizedODE):
         ode_input_perturbation: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         return self.compute_update(
             ode_input_perturbation,

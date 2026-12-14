@@ -106,25 +106,47 @@ single-quantity problem drops from 10.5 to 3.3 us (min of 5, 200k iterations);
 end-to-end this corresponds to roughly 7 us/step (~7%) on the scalar fixed-step
 benchmark and a few percent on Kaps.
 
+### Misc small per-step allocations (implemented in a follow-up commit)
+
+- `OpenMDAOODE.compute_update`/`compute_update_derivative` allocated fresh
+  `stage_update`/`stage_state`/`independent_output` arrays per stage that the
+  scheme then copied into its state rows. Both methods (and the
+  `DiscretizedODE` interface) now accept a keyword-only
+  `result_buffer: DiscretizedODEResultState` (replacing the
+  `linearization_point_buffer` kwarg of the previous iteration on this branch,
+  which it subsumes); the scheme passes its per-stage state rows, OpenMDAOODE
+  reads vector data and serializes the linearization point directly into them,
+  and all copies became `is not` identity checks. Custom implementations may
+  ignore the buffer as before. Measured on explicit Euler with 5000 steps:
+  state 1 81 -> 73 us/step, state 1000 138.5 -> 127.9 us/step (best of 3).
+- `_compute_final_independent_outputs` and its forward derivative variant
+  allocated a zero array per step (which was immediately copied into an
+  already-zero destination); they became `_set_final_independent_outputs`/
+  `_set_final_independent_output_derivative` writing `out[:] = 0.0`, keeping the
+  single extension point for a future real implementation. The adjoint variant
+  keeps its accumulation semantics and was left as is.
+- `_accumulate_step` gained an `out` parameter; `compute_step` and
+  `compute_step_derivative` use it to write into `final_state` via `np.add(...,
+  out=out)`, saving one temporary and one copy per step.
+- `_roll_step_and_error_history` replaced two `np.roll` temporaries per accepted
+  step with an in-place slice shift.
+
+Deliberately not done: caching the stage-0 zero array of `_accumulate_stages`
+(input arrays are handed to user ODE implementations and must not be shared
+mutable buffers; the per-call cost is one small `np.zeros`), buffering the
+`final_state - start_state` temporary in `get_ode_state` (adaptive-only, would
+need a scratch lifecycle across the scheme interface, and the OpenMDAOODE norm
+does not even read that field), and result buffers for the adjoint stage
+evaluations (results are consumed by accumulation with negative factors, so
+destination buffers would save little).
+
 ## Remaining optimization opportunities
 
-### 1. Misc small per-step allocations
+### 1. `warnings.warn` in `error_controller.ErrorController._run`
 
-- `np.roll` in `_roll_step_and_error_history` allocates two temporary arrays per
-  accepted step (size 2 each) — replaceable by manual shifts.
-- `_accumulate_stages` allocates `np.zeros` for stage 0; `_accumulate_step`
-  returns temporaries (`start_state + einsum(...)` instead of writing into
-  `final_state` with `out=`); `get_ode_state` allocates a
-  `final_state - start_state` temporary per step attempt.
-- `StageOrderedRungeKuttaDiscretization._compute_final_independent_outputs`
-  (and its derivative versions) allocate zero arrays every step although the
-  target slices are already zero at initialization.
-- `OpenMDAOODE.compute_update` allocates `stage_update`/`stage_state`/
-  `independent_output` arrays per stage; writing through into
-  `state.stage_updates[stage]` slices would avoid allocate-then-copy.
-- `error_controller.ErrorController._run` emits `warnings.warn` on every step
-  when `error_measure == 0` (deduplicated by the default warning filter, but
-  expensive under `pytest -W always` or `-W error`).
+`ErrorController._run` emits `warnings.warn` on every step when
+`error_measure == 0` (deduplicated by the default warning filter, but expensive
+under `pytest -W always` or `-W error`).
 
 ## Bugs found and fixed alongside
 
@@ -151,6 +173,7 @@ benchmark and a few percent on Kaps.
 | Kaps SDIRK2, 2000 steps, fwd x2 seeds (AllCheckpoint) | 23.6 s | 11.7 s |
 | Kaps adaptive Heun-Euler, 2 ranks (norm allreduces) | 3.14 s (1402) | 3.03 s (0) |
 | transfer pair, 1 qty (get_source/name access -> cached views) | 10.5 us | 3.3 us |
+| explicit Euler, 5000 steps, result buffers (state 1 / state 1000) | 81 / 138.5 us/step | 73 / 127.9 us/step |
 | pytest tests/test_checkpointed_time_integration.py | 233 s | 164-177 s |
 
 All values reproduce the original final states bit-for-bit (fixed-step paths are

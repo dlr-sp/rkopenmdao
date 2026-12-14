@@ -43,14 +43,14 @@ class MockODE(DiscretizedODE):
         step_size,
         stage_factor,
         *,
-        linearization_point_buffer=None,
+        result_buffer=None,
     ):
         return DiscretizedODEResultState(
             np.zeros(0), np.zeros(0), np.zeros(0), np.zeros(0)
         )
 
     def compute_update_derivative(
-        self, ode_input_perturbation, step_size, stage_factor
+        self, ode_input_perturbation, step_size, stage_factor, *, result_buffer=None
     ):
         return DiscretizedODEResultState(np.zeros(0), np.zeros(0), np.zeros(0))
 

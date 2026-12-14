@@ -2,8 +2,6 @@
 
 from abc import ABC, abstractmethod
 
-import numpy as np
-
 from rkopenmdao.states import (
     DiscretizedODEInputState,
     DiscretizedODEResultState,
@@ -23,7 +21,7 @@ class DiscretizedODE(ABC):
         step_size: float,
         stage_factor: float,
         *,
-        linearization_point_buffer: np.ndarray | None = None,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         """
         Given the information from the start of the time step and stage, as well as time
@@ -41,13 +39,13 @@ class DiscretizedODE(ABC):
             Step size of the current time step
         stage_factor: float
             A stage specific factor on the step size
-        linearization_point_buffer: np.ndarray | None
-            Optional preallocated array in which implementations that support it must
-            store the linearization point in place, and which they must then also
-            return as the linearization point of the result (allowing callers to skip
-            an extra copy). Implementations that do not support in-place export may
-            ignore the buffer, but still need to return a valid linearization point,
-            which the caller will then copy into the buffer.
+        result_buffer: DiscretizedODEResultState | None
+            Optional preallocated result state whose arrays implementations that support
+            in-place writing must store the stage update, stage state, independent
+            output and (if not None) linearization point in place, and which they must
+            then also return (allowing callers to skip extra copies). Implementations
+            that do not support in-place writing may ignore the buffer, but still need
+            to return a valid result, which the caller will then copy into the buffer.
 
         Returns
         -------
@@ -61,6 +59,8 @@ class DiscretizedODE(ABC):
         ode_input_perturbation: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         """
         Computes the matrix-vector product with the jacobian matrix of the stage update,
@@ -77,6 +77,13 @@ class DiscretizedODE(ABC):
             Step size of the current time step
         stage_factor: float
             Stage specific factor on the step size
+        result_buffer: DiscretizedODEResultState | None
+            Optional preallocated result state whose arrays implementations that support
+            in-place writing must store the perturbed stage update, stage state and
+            independent output in place, and which they must then also return.
+            Implementations that do not support in-place writing may ignore the buffer,
+            but still need to return a valid result, which the caller will then copy
+            into the buffer.
 
         Returns
         -------

@@ -422,12 +422,12 @@ class CheckpointedTimeIntegration(TimeIntegrationInterface):
         error_measure : float
             Error measure of the accepted step to record.
         """
-        new_step_size_history = np.roll(time_integration_state.step_size_history, 1)
-        new_step_size_history[0] = step_size
-        new_error_history = np.roll(time_integration_state.error_history, 1)
-        new_error_history[0] = error_measure
-        time_integration_state.step_size_history[:] = new_step_size_history
-        time_integration_state.error_history[:] = new_error_history
+        step_size_history = time_integration_state.step_size_history
+        step_size_history[1:] = step_size_history[:-1]
+        step_size_history[0] = step_size
+        error_history = time_integration_state.error_history
+        error_history[1:] = error_history[:-1]
+        error_history[0] = error_measure
 
     def _compute_single_step(
         self,

@@ -75,18 +75,28 @@ def test_compute_update_linearization_point(result, expected_linearization, requ
     assert result_state.linearization_point == pytest.approx(expected_linearization)
 
 
-def test_compute_update_linearization_point_buffer(identity_openmdao_ode):
-    """Test that a provided linearization point buffer is written in place and
-    returned as the result's linearization point."""
-    buffer = np.zeros(identity_openmdao_ode.get_linearization_point_size())
+def test_compute_update_result_buffer(identity_openmdao_ode):
+    """Test that a provided result buffer is written in place for all result
+    arrays and that those arrays are also returned as the result."""
+    buffer = DiscretizedODEResultState(
+        np.full(1, np.nan),
+        np.full(1, np.nan),
+        np.zeros(0),
+        np.zeros(identity_openmdao_ode.get_linearization_point_size()),
+    )
     result_state = identity_openmdao_ode.compute_update(
         DiscretizedODEInputState(np.ones(1), np.ones(1), np.ones(1), 0.0),
         DELTA_T,
         0.0,
-        linearization_point_buffer=buffer,
+        result_buffer=buffer,
     )
-    assert result_state.linearization_point is buffer
-    assert buffer == pytest.approx(
+    assert result_state.stage_update is buffer.stage_update
+    assert result_state.stage_state is buffer.stage_state
+    assert result_state.independent_output is buffer.independent_output
+    assert result_state.linearization_point is buffer.linearization_point
+    assert buffer.stage_update == pytest.approx([1 + DELTA_T])
+    assert np.all(np.isnan(buffer.stage_state))  # stage state is currently unwritten
+    assert buffer.linearization_point == pytest.approx(
         np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1 + DELTA_T])
     )
 
@@ -127,6 +137,32 @@ def test_compute_update_derivative(identity_openmdao_ode, compute_update_output)
     ).stage_update
 
     assert update_pert == pytest.approx(2 + 2 * DELTA_T)
+
+
+def test_compute_update_derivative_result_buffer(
+    identity_openmdao_ode, compute_update_output
+):
+    """Test that a provided result buffer is written in place for all forward
+    derivative result arrays and returned as the result."""
+    buffer = DiscretizedODEResultState(
+        np.full(1, np.nan), np.full(1, np.nan), np.zeros(0), None
+    )
+    result_pert = identity_openmdao_ode.compute_update_derivative(
+        DiscretizedODEInputState(
+            np.ones(1),
+            np.ones(1),
+            np.ones(1),
+            0.0,
+            compute_update_output.linearization_point,
+        ),
+        DELTA_T,
+        0.0,
+        result_buffer=buffer,
+    )
+    assert result_pert.stage_update is buffer.stage_update
+    assert result_pert.stage_state is buffer.stage_state
+    assert result_pert.independent_output is buffer.independent_output
+    assert buffer.stage_update == pytest.approx(2 + 2 * DELTA_T)
 
 
 def test_compute_update_adjoint_derivative(

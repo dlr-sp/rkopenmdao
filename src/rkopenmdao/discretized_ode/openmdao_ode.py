@@ -360,7 +360,7 @@ class OpenMDAOODE(DiscretizedODE):
         step_size: float,
         stage_factor: float,
         *,
-        linearization_point_buffer: np.ndarray | None = None,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         """
         Computes the update of one time stage of the wrapped ODE by transferring
@@ -376,11 +376,12 @@ class OpenMDAOODE(DiscretizedODE):
             Step size of the current time step.
         stage_factor: float
             A stage specific factor on the step size.
-        linearization_point_buffer: np.ndarray | None
-            Optional preallocated array into which the linearization point is
-            written in place. If it has the expected size, it is also returned as
-            the linearization point of the result, so callers can skip a copy. If
-            None, a fresh snapshot array is allocated and returned.
+        result_buffer: DiscretizedODEResultState | None
+            Optional preallocated result state. When given, the stage update, stage
+            state and independent output are read directly into its arrays and the
+            linearization point is serialized into its linearization_point (unless
+            that is None), so callers can skip copies. If None, fresh arrays are
+            allocated for the returned result.
 
         Returns
         -------
@@ -399,18 +400,24 @@ class OpenMDAOODE(DiscretizedODE):
         self._om_data_exchange.stage_factor = stage_factor
         self._time_stage_problem.model.run_solve_nonlinear()
 
-        stage_update = np.zeros_like(ode_input.step_input)
-        stage_state = np.zeros_like(stage_update)
-        independent_output = np.zeros(
-            0
-        )  # Currently not used, needs update in metadata_extractor
+        if result_buffer is None:
+            stage_update = np.zeros_like(ode_input.step_input)
+            stage_state = np.zeros_like(stage_update)
+            # Currently not used, needs update in metadata_extractor
+            independent_output = np.zeros(0)
+            linearization_point_target = None
+        else:
+            stage_update = result_buffer.stage_update
+            stage_state = result_buffer.stage_state
+            independent_output = result_buffer.independent_output
+            linearization_point_target = result_buffer.linearization_point
 
         self._om_vector_to_output_state(
             outputs, stage_update, stage_state, independent_output
         )
 
         linearization_point = self._get_linearization_point(
-            inputs, outputs, target=linearization_point_buffer
+            inputs, outputs, target=linearization_point_target
         )
         return DiscretizedODEResultState(
             stage_update, stage_state, independent_output, linearization_point
@@ -421,6 +428,8 @@ class OpenMDAOODE(DiscretizedODE):
         ode_input_perturbation: DiscretizedODEInputState,
         step_size: float,
         stage_factor: float,
+        *,
+        result_buffer: DiscretizedODEResultState | None = None,
     ) -> DiscretizedODEResultState:
         """
         Computes the matrix-vector product with the jacobian matrix of the stage
@@ -439,6 +448,11 @@ class OpenMDAOODE(DiscretizedODE):
             Step size of the current time step.
         stage_factor: float
             Stage specific factor on the step size.
+        result_buffer: DiscretizedODEResultState | None
+            Optional preallocated result state. When given, the perturbed stage
+            update, stage state and independent output are read directly into its
+            arrays, so callers can skip copies. If None, fresh arrays are allocated
+            for the returned result. Its linearization_point is not used.
 
         Returns
         -------
@@ -464,11 +478,15 @@ class OpenMDAOODE(DiscretizedODE):
 
         self._om_run_solve_linear("fwd")
 
-        stage_update_pert = np.zeros_like(ode_input_perturbation.step_input)
-        stage_state_pert = np.zeros_like(stage_update_pert)
-        independent_output_pert = np.zeros(
-            0
-        )  # Currently not used, needs update in metadata_extractor
+        if result_buffer is None:
+            stage_update_pert = np.zeros_like(ode_input_perturbation.step_input)
+            stage_state_pert = np.zeros_like(stage_update_pert)
+            # Currently not used, needs update in metadata_extractor
+            independent_output_pert = np.zeros(0)
+        else:
+            stage_update_pert = result_buffer.stage_update
+            stage_state_pert = result_buffer.stage_state
+            independent_output_pert = result_buffer.independent_output
         self._om_vector_to_output_state(
             d_outputs, stage_update_pert, stage_state_pert, independent_output_pert
         )
